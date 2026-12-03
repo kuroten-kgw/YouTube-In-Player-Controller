@@ -12,6 +12,16 @@ document.addEventListener('DOMContentLoaded', () => {
   const quickLoopVal = document.getElementById('quick-loop-val');
   
   const nicoEnableCb = document.getElementById('nico-enable');
+  const syncEnableCb = document.getElementById('sync-enable');
+  const syncJumpSlider = document.getElementById('sync-jump-slider');
+  const syncJumpVal = document.getElementById('sync-jump-val');
+  const syncCorrSlider = document.getElementById('sync-corr-slider');
+  const syncCorrVal = document.getElementById('sync-corr-val');
+  const showSyncParts = () => {
+    const on = syncEnableCb.checked;
+    document.getElementById('sync-settings').style.display = on ? 'block' : 'none';
+    document.querySelectorAll('.sync-only').forEach(el => { el.style.display = on ? '' : 'none'; });
+  };
   const closeBtn = document.getElementById('close-btn');
   const updateBtn = document.getElementById('update-btn');
   const updateStatus = document.getElementById('update-status');
@@ -23,7 +33,10 @@ document.addEventListener('DOMContentLoaded', () => {
       uiOpacity: parseFloat(opacitySlider.value),
       enableThirdRow: thirdRowEnableCb.checked,
       quickLoopTime: parseInt(quickLoopSlider.value, 10),
-      enableNico: nicoEnableCb.checked
+      enableNico: nicoEnableCb.checked,
+      enableSync: syncEnableCb.checked,
+      syncJump: parseFloat(syncJumpSlider.value),
+      syncMaxCorr: parseInt(syncCorrSlider.value, 10) / 100
     });
   };
 
@@ -33,7 +46,10 @@ document.addEventListener('DOMContentLoaded', () => {
     uiOpacity: 1.0, 
     enableThirdRow: true,
     quickLoopTime: 10,
-    enableNico: false 
+    enableNico: false,
+    enableSync: false,
+    syncJump: 0.6,
+    syncMaxCorr: 0.08
   }, (items) => {
     masterEnableCb.checked = items.masterEnable;
     posSlider.value = items.uiPosition;
@@ -46,11 +62,21 @@ document.addEventListener('DOMContentLoaded', () => {
     quickLoopVal.textContent = items.quickLoopTime;
     
     nicoEnableCb.checked = items.enableNico;
+
+    syncEnableCb.checked = items.enableSync;
+    syncJumpSlider.value = items.syncJump;
+    syncJumpVal.textContent = items.syncJump.toFixed(1);
+    syncCorrSlider.value = Math.round(items.syncMaxCorr * 100);
+    syncCorrVal.textContent = Math.round(items.syncMaxCorr * 100);
+    showSyncParts();
   });
 
   masterEnableCb.addEventListener('change', saveSettingsInstantly);
   nicoEnableCb.addEventListener('change', saveSettingsInstantly);
   thirdRowEnableCb.addEventListener('change', saveSettingsInstantly);
+  syncEnableCb.addEventListener('change', () => { showSyncParts(); saveSettingsInstantly(); });
+  syncJumpSlider.addEventListener('input', () => { syncJumpVal.textContent = parseFloat(syncJumpSlider.value).toFixed(1); saveSettingsInstantly(); });
+  syncCorrSlider.addEventListener('input', () => { syncCorrVal.textContent = syncCorrSlider.value; saveSettingsInstantly(); });
   
   posSlider.addEventListener('input', () => { posVal.textContent = posSlider.value; saveSettingsInstantly(); });
   opacitySlider.addEventListener('input', () => { opacityVal.textContent = opacitySlider.value; saveSettingsInstantly(); });
@@ -68,6 +94,8 @@ document.addEventListener('DOMContentLoaded', () => {
   enableWheelOnSlider(posSlider, 1);
   enableWheelOnSlider(opacitySlider, 0.1);
   enableWheelOnSlider(quickLoopSlider, 1);
+  enableWheelOnSlider(syncJumpSlider, 0.1);
+  enableWheelOnSlider(syncCorrSlider, 1);
 
   closeBtn.addEventListener('click', () => window.close());
 
@@ -83,12 +111,21 @@ document.addEventListener('DOMContentLoaded', () => {
       const currentVersion = chrome.runtime.getManifest().version;
 
       if (latestVersion.localeCompare(currentVersion, undefined, { numeric: true, sensitivity: 'base' }) > 0) {
-        updateStatus.innerHTML = `🎉 新バージョン (v${latestVersion}) があります！<br><a href="${data.html_url}" target="_blank" style="color: #1976d2; font-weight: bold; text-decoration: underline;">ダウンロードを開く</a>`;
+        updateStatus.textContent = `🎉 新バージョン (v${latestVersion}) があります！`;
+        if (/^https:\/\/github\.com\//.test(data.html_url || '')) {
+          const a = document.createElement('a');
+          a.href = data.html_url;
+          a.target = '_blank';
+          a.textContent = 'ダウンロードを開く';
+          a.style.cssText = 'color: #1976d2; font-weight: bold; text-decoration: underline;';
+          updateStatus.append(document.createElement('br'), a);
+        }
       } else {
         updateStatus.textContent = "最新バージョンをご利用中です。";
       }
     } catch (err) {
-      updateStatus.innerHTML = "<span style='color:red;'>確認に失敗しました。</span>";
+      updateStatus.textContent = "確認に失敗しました。";
+      updateStatus.style.color = "red";
     } finally {
       updateBtn.disabled = false;
     }

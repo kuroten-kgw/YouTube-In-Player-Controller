@@ -1,0 +1,21 @@
+LipSync Bridge に含まれる第三者ソフトウェア
+==========================================
+
+本ソフトは以下のソフトウェアを含みます。各ライセンスの全文は各プロジェクトの配布物を参照してください。
+
+- Python 3.14 ............ Python Software Foundation License   https://www.python.org/
+- Tcl/Tk ................. Tcl/Tk License (BSD-style)           https://www.tcl.tk/
+- NumPy .................. BSD 3-Clause                         https://numpy.org/
+- OpenBLAS (NumPy 同梱) .. BSD 3-Clause                         https://www.openblas.net/
+- websockets ............. BSD 3-Clause                         https://github.com/python-websockets/websockets
+- python-sounddevice ..... MIT                                  https://github.com/spatialaudio/python-sounddevice
+- PortAudio .............. MIT                                  https://www.portaudio.com/
+- CFFI / libffi .......... MIT                                  https://cffi.readthedocs.io/
+- Opus (libopus) ......... BSD 3-Clause                         https://opus-codec.org/
+- OpenSSL ................ Apache License 2.0                   https://www.openssl.org/
+- zlib ................... zlib License                         https://zlib.net/
+- Microsoft Visual C++ ランタイム (再頒布可能ファイル)
+
+実行時にダウンロードして使用するもの (同梱はしていません):
+- yt-dlp ................. The Unlicense                        https://github.com/yt-dlp/yt-dlp
+- QuickJS-ng ............. MIT                                  https://github.com/quickjs-ng/quickjs

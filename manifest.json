@@ -1,15 +1,14 @@
 {
   "manifest_version": 3,
   "name": "YouTube In-Player Controller",
-  "version": "1.4",
-  "description": "YouTubeとニコニコ動画の再生画面内に、専用コントローラーを追加します。",
+  "version": "1.5",
+  "description": "YouTubeとニコニコ動画の再生画面内に、専用コントローラーを追加します。DJの出音 / Pro DJ Link にMVを自動追従させるリップシンク機能付き。",
   "permissions": [
     "storage"
   ],
   "host_permissions": [
     "*://*.youtube.com/*",
-    "*://*.nicovideo.jp/*",
-    "https://api.github.com/*"
+    "*://*.nicovideo.jp/*"
   ],
   "action": {
     "default_popup": "popup.html"
@@ -20,7 +19,10 @@
         "*://*.youtube.com/*",
         "*://*.nicovideo.jp/*"
       ],
-      "js": ["content.js"]
+      "js": [
+        "sync-core.js",
+        "content.js"
+      ]
     }
   ]
 }
