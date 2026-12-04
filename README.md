@@ -25,7 +25,8 @@ LipSync機能を使う場合は、別途「LipSync Bridge」が必要です（[L
 ## YouTube In-Player Controllerの使い方 (v1.5)
 
 プレイヤーに表示されるパネルから各種操作を行います。
-<img width="1353" height="854" alt="image" src="https://github.com/user-attachments/assets/33e3718f-8d53-4da2-9d0e-0aa21fc44045" />
+<img width="1357" height="845" alt="image" src="https://github.com/user-attachments/assets/9ba268a4-0c64-4213-819d-09b018ded838" />
+
 
 ### 1段目：時間調整 (Adjust)
 - **▶ / ⏸**：動画の再生・一時停止を切り替えます。
