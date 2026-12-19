@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # MV 音声の解析結果キャッシュは拡張フォルダの外に置く
 CACHE = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'YouTubeInPlayerController', 'lipsync-cache')
 REF_SR = 16000
+CACHE_MAX_MB = 500   # 解析キャッシュの上限 (0 = 無制限)。超えたら長く使っていない MV から消す
 BLOCK_SEC = 0.01    # 入力ブロック長 (10ms)
 
 
@@ -60,9 +61,14 @@ def log(*a):
 
 
 # ---------------- MV 音声の取得と特徴量キャッシュ ----------------
+class Cancelled(Exception):
+    """取得中に動画が切り替わった / タブが閉じられた"""
+
+
 class RefLoader:
-    def __init__(self, on_ready):
+    def __init__(self, on_ready, ask_page=None):
         self.on_ready = on_ready
+        self.ask_page = ask_page   # ニコニコ / BiliBili: 開いているページから音声をもらう (vid -> bytes | None)
         self.state = {}          # vid -> 'loading' | 'ready' | 'error: ...'
         self.lock = threading.Lock()
         os.makedirs(CACHE, exist_ok=True)
@@ -72,6 +78,7 @@ class RefLoader:
                     os.remove(os.path.join(CACHE, f))
                 except OSError:
                     pass
+        prune_cache()
 
     def request(self, vid, deliver=False):
         """deliver=False: 解析だけ (済んでいれば何もしない) / True: 解析後に照合へ渡す"""
@@ -84,23 +91,39 @@ class RefLoader:
 
     def _load(self, vid):
         try:
-            feats = self.features(vid)
+            feats = self.features(vid, self.ask_page)
             self.state[vid] = 'ready'
             self.on_ready(Reference(vid, feats))
+        except Cancelled:
+            self.state.pop(vid, None)   # 次に開いた時にもう一度取得する
+            log(f'[ref] {vid} は動画が切り替わったため中止しました')
         except Exception as e:  # noqa: BLE001
             self.state[vid] = f'error: {e}'
             log(f'[ref] {vid} 失敗: {e}')
-            log('[ref] YouTube 側の仕様変更で yt-dlp が古くなっている可能性があります。'
+            if tools.site(vid) != 'yt':
+                log('[ref] ログインが必要な動画は、ログインした Chrome で開き直してください (拡張機能も v1.6 以降が必要)')
+            log('[ref] サイト側の仕様変更で yt-dlp が古くなっている可能性があります。'
                 '「yt-dlpを更新」(スクリプト版は pip install -U "yt-dlp[default]") の後、Alt+R で再取得')
 
     @staticmethod
-    def features(vid):
-        npy = os.path.join(CACHE, f'{vid}.v{FEAT_VERSION}.npy')   # 特徴量の仕様が変わったら作り直す
+    def features(vid, ask_page=None):
+        npy = os.path.join(CACHE, f'{tools.file_key(vid)}.v{FEAT_VERSION}.npy')   # 特徴量の仕様が変わったら作り直す
         if os.path.exists(npy):
+            try:
+                os.utime(npy)   # 最終使用日時 (上限を超えた時、古い順に消すため)
+            except OSError:
+                pass
             return np.load(npy)
         t0 = time.time()
         log(f'[ref] {vid} の音声を取得中...')
-        src = tools.fetch_audio(vid, CACHE, log)
+        data = ask_page(vid) if ask_page and tools.site(vid) != 'yt' else None
+        if data:
+            src = os.path.join(CACHE, tools.file_key(vid) + '.mp4')
+            with open(src, 'wb') as f:
+                f.write(data)
+            del data
+        else:
+            src = tools.fetch_audio(vid, CACHE, log)
         try:
             pcm = tools.decode_mono(src, REF_SR)
         finally:
@@ -108,7 +131,88 @@ class RefLoader:
         feats = extract(pcm, REF_SR)
         np.save(npy, feats)
         log(f'[ref] {vid} 準備完了 ({len(feats) / 100:.0f}s, {time.time() - t0:.1f}s)')
+        prune_cache(keep=npy)
         return feats
+
+
+def cache_size_mb():
+    try:
+        return sum(e.stat().st_size for e in os.scandir(CACHE) if e.name.endswith('.npy')) / 1048576
+    except OSError:
+        return 0.0
+
+
+def prune_cache(keep=None, limit_mb=None):
+    """解析キャッシュを上限以下にする (古い仕様のファイルは常に消す / それ以外は使っていない順)"""
+    if limit_mb is None:
+        limit_mb = CACHE_MAX_MB
+    if not os.path.isdir(CACHE):
+        return
+    suffix = f'.v{FEAT_VERSION}.npy'
+    files = []
+    for f in os.listdir(CACHE):
+        p = os.path.join(CACHE, f)
+        if not f.endswith('.npy') or p == keep:
+            continue
+        try:
+            if not f.endswith(suffix):
+                os.remove(p)
+                continue
+            st = os.stat(p)
+            files.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            pass
+    if not limit_mb or limit_mb <= 0:   # 無制限
+        return
+    total = sum(sz for _, sz, _ in files) + (os.path.getsize(keep) if keep and os.path.exists(keep) else 0)
+    limit = limit_mb * 1024 * 1024
+    removed = 0
+    for _, sz, p in sorted(files):
+        if total <= limit:
+            break
+        try:
+            os.remove(p)
+            total -= sz
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        log(f'[cache] 上限 {limit_mb}MB を超えたため、古い解析データを {removed} 件削除しました')
+
+
+class PageAudio:
+    """ブラウザのページから送られてくる音声の受け皿 (受信はイベントループ、待つのは解析スレッド)"""
+    IDLE_SEC = 15               # これだけ何も届かなければ諦める
+    MAX_BYTES = 512 * 1048576
+
+    def __init__(self, vid, ws):
+        self.vid, self.ws = vid, ws
+        self.parts, self.size = [], 0
+        self.done = threading.Event()
+        self.error = None
+        self.last = time.monotonic()
+
+    def add(self, data):
+        self.last = time.monotonic()
+        if self.done.is_set():
+            return
+        self.size += len(data)
+        if self.size > self.MAX_BYTES:
+            self.finish('音声が大きすぎます')
+        else:
+            self.parts.append(data)
+
+    def finish(self, error=None):
+        if not self.done.is_set():
+            self.error = error
+            self.done.set()
+
+    def wait(self):
+        while not self.done.wait(0.25):
+            if time.monotonic() - self.last > self.IDLE_SEC:
+                self.finish('応答がありません')
+        parts, self.parts = self.parts, []
+        return None if self.error else b''.join(parts)
 
 
 # ---------------- 音声入力 ----------------
@@ -190,7 +294,10 @@ class Bridge:
         self.source = args.source
         self.matcher = AudioMatcher()
         self.vid = None
-        self.loader = RefLoader(self._ref_ready)
+        self.loader = RefLoader(self._ref_ready, self._ask_page)
+        self.tab_vid = {}        # タブ(接続)ごとに開いている動画
+        self.push_tabs = set()   # 音声をページから渡せるタブ
+        self.page_audio = {}     # vid -> PageAudio (受け取り中)
         self.pl = None
         self.map_off = None      # MV位置 - DJ曲位置 (音声照合で学習)
         self.prev_dj = None      # (deck番号, 位置, 時刻) ジャンプ検出用
@@ -244,6 +351,31 @@ class Bridge:
             self.matcher.set_ref(ref)
             self.map_off = None
 
+    def _ask_page(self, vid):
+        """その動画を開いているタブに音声を頼む (解析スレッドから呼ぶ)。もらえなければ None → yt-dlp で取得"""
+        ws = next((w for w in list(self.push_tabs) if self.tab_vid.get(w) == vid), None)
+        if ws is None or not self.loop:
+            return None
+        job = self.page_audio[vid] = PageAudio(vid, ws)
+
+        async def ask():
+            try:
+                await ws.send(json.dumps({'type': 'need-audio', 'id': vid}))
+            except Exception:  # noqa: BLE001  タブが閉じられた
+                job.finish('接続が切れました')
+        try:
+            asyncio.run_coroutine_threadsafe(ask(), self.loop)
+            data = job.wait()
+        except RuntimeError:   # 停止処理中
+            return None
+        finally:
+            self.page_audio.pop(vid, None)
+        if job.error == 'aborted' or ws not in self.conns:
+            raise Cancelled
+        if job.error:
+            log(f'[ref] {vid} ページからの取得に失敗 ({job.error}) → yt-dlp で取得します')
+        return data
+
     def set_video(self, vid):
         if vid == self.vid:
             return
@@ -257,7 +389,8 @@ class Bridge:
         """ProLink は初めて使う時に起動する (audio だけなら通信もスレッドも動かさない)"""
         if self.pl is None and not self.args.no_prolink:
             from prolink import ProLink
-            self.pl = ProLink(self.args.prolink_device, self.args.prolink_ip, log=log)
+            self.pl = ProLink(self.args.prolink_device, self.args.prolink_ip, log=log,
+                              relay_port=getattr(self.args, 'prolink_relay', 0) or 0)
             self.pl.start()
 
     def clock(self, now):
@@ -313,7 +446,7 @@ class Bridge:
         self.stop_event = asyncio.Event()
         conns = self.conns
         subs = self.subs   # 同期ON のタブだけにクロックを送る
-        tab_vid = {}   # タブ(接続)ごとに開いている動画
+        tab_vid, push_tabs = self.tab_vid, self.push_tabs
 
         def pick_video(prefer=None):
             # 追従する動画 = Sync ON のタブの動画 (最後に操作したタブ優先)。無ければ最後に開かれた動画
@@ -326,20 +459,36 @@ class Bridge:
 
         async def handler(ws):
             conns.add(ws)
+            receiving = None   # このタブから受け取り中の音声
             log('[ws] 拡張が接続')
             await ws.send(json.dumps({'type': 'state', 'src': self.source}))
             try:
                 async for raw in ws:
+                    if isinstance(raw, bytes):
+                        if receiving:
+                            receiving.add(raw)
+                        continue
                     try:
                         m = json.loads(raw)
                     except ValueError:
                         continue
                     t = m.get('type')
                     if t == 'video':
-                        tab_vid[ws] = m.get('id')
+                        vid = m.get('id')
+                        tab_vid[ws] = vid if vid and tools.valid_id(vid) else None
+                        (push_tabs.add if m.get('push') else push_tabs.discard)(ws)
                         if tab_vid[ws]:
                             self.loader.request(tab_vid[ws])   # どのタブの動画も先に解析だけはしておく
                         pick_video(ws)
+                    elif t == 'audio-begin':
+                        job = self.page_audio.get(m.get('id'))
+                        receiving = job if job and job.ws is ws else None
+                        if receiving:
+                            receiving.last = time.monotonic()
+                    elif t in ('audio-end', 'audio-fail'):
+                        if receiving and receiving.vid == m.get('id'):
+                            receiving.finish(str(m.get('reason') or '不明なエラー') if t == 'audio-fail' else None)
+                            receiving = None
                     elif t == 'subscribe':
                         if m.get('value'):
                             subs.discard(ws)
@@ -361,6 +510,10 @@ class Bridge:
                 conns.discard(ws)
                 subs.discard(ws)
                 tab_vid.pop(ws, None)
+                push_tabs.discard(ws)
+                for job in list(self.page_audio.values()):
+                    if job.ws is ws:
+                        job.finish('接続が切れました')
 
         try:
             server = await serve(handler, '127.0.0.1', self.args.port)
@@ -402,17 +555,23 @@ def make_parser():
     ap.add_argument('--no-prolink', action='store_true')
     ap.add_argument('--prolink-device', type=int, default=7, help='名乗る仮想CDJ番号(実機と被らない番号)')
     ap.add_argument('--prolink-ip', help='DJ Link 側NICのIP (自動検出できない時)')
+    ap.add_argument('--prolink-relay', type=int, default=0, metavar='PORT',
+                    help='DJ Link に自分では参加せず、他のソフトが 127.0.0.1:PORT に転送するパケットを使う')
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--debug', action='store_true', help='照合の状態を2秒ごとに表示')
     ap.add_argument('--record', metavar='WAV', help='診断用: 入力音をWAVに保存 (最大 --record-max 秒)')
     ap.add_argument('--record-max', type=float, default=600.0)
     ap.add_argument('--list-devices', action='store_true')
-    ap.add_argument('--prefetch', nargs='+', metavar='VIDEO_ID', help='本番前にMV音声を取得・解析しておく')
+    ap.add_argument('--cache-max', type=float, default=CACHE_MAX_MB, metavar='MB',
+                    help='MV 解析キャッシュの上限 (既定 500MB, 0 = 無制限)')
+    ap.add_argument('--prefetch', nargs='+', metavar='VIDEO_ID', help='本番前にMV音声を取得・解析しておく (YouTube / ニコニコ動画 / BiliBili の ID か URL)')
     return ap
 
 
 def main():
     a = make_parser().parse_args()
+    global CACHE_MAX_MB
+    CACHE_MAX_MB = a.cache_max
 
     if a.list_devices:
         import sounddevice as sd
@@ -420,7 +579,10 @@ def main():
         return
     if a.prefetch:
         for v in a.prefetch:
-            v = v.split('v=')[-1].split('&')[0].split('/')[-1]
+            v = tools.parse_id(v)
+            if not tools.valid_id(v):
+                log(f'[ref] 動画IDとして読めません: {v}')
+                continue
             RefLoader.features(v)
         return
 

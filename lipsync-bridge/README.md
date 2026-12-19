@@ -1,6 +1,6 @@
-# LipSync (YouTube In-Player Controller v1.5)
+# LipSync (YouTube In-Player Controller v1.5〜)
 
-DJが流している曲に YouTube の MV を自動追従させる機能です。
+DJが流している曲に YouTube / ニコニコ動画 / BiliBili の MV を自動追従させる機能です。
 
 - 普段は再生速度の微調整だけで寄せ、大きく離れた時（既定 0.6秒以上）だけジャンプ
 - **DJ曲の再生時間は MV の時間として使わない**。位置は「DJの出音」と「MVそのものの音声」の照合で決める
@@ -12,7 +12,7 @@ DJが流している曲に YouTube の MV を自動追従させる機能です�
 
 `LipSyncBridge.exe` を起動 → 入力デバイスを選んで **開始**。Audio / ProLink の切替、入力レベル、照合状態も画面で確認できます。
 MV 音声の取得に使う yt-dlp.exe（と、PC に Deno / Node.js が無ければ QuickJS）は初回に自動でダウンロードされ、`%LOCALAPPDATA%\YouTubeInPlayerController\tools` に置かれます。
-YouTube 側の変更で取得に失敗するようになったら **yt-dlpを更新** を押してください。
+サイト側の変更で取得に失敗するようになったら **yt-dlpを更新** を押してください。
 
 exe の作り直し（出力は拡張フォルダの外。既定はデスクトップ\LipSyncBridge-dist）:
 
@@ -43,15 +43,15 @@ python -m pip install -r lipsync-bridge\requirements.txt
 
 1. ブリッジを起動（上記）
 2. 拡張のポップアップで「🎤 リップシンク機能を使う」にチェック
-3. YouTube で MV を開く → コントローラー4段目の **Sync** を押す（または Alt+Y）
+3. YouTube / ニコニコ動画 / BiliBili（後の2つは「〜でもUIを表示」も ON）で MV を開く → コントローラー4段目の **Sync** を押す（または Alt+Y）
 
 MV を開いた時点で（Sync OFF でも）ブリッジが MV 音声の取得・解析を始めます。本番前にまとめて解析しておくこともできます:
 
 ```powershell
-.\start-lipsync-bridge.bat --prefetch VIDEO_ID1 VIDEO_ID2
+.\start-lipsync-bridge.bat --prefetch VIDEO_ID1 sm9 https://www.nicovideo.jp/watch/sm9
 ```
 
-解析結果は `%LOCALAPPDATA%\YouTubeInPlayerController\lipsync-cache` に保存されます。
+解析結果は `%LOCALAPPDATA%\YouTubeInPlayerController\lipsync-cache` に保存されます（MV 1本あたり約1〜3MB。合計 500MB を超えると、長く開いていない MV から自動で削除。上限は画面の「解析キャッシュ上限」、スクリプト版は `--cache-max MB` で変更、0 で無制限）。
 
 ## モード
 
@@ -69,14 +69,33 @@ MV を開いた時点で（Sync OFF でも）ブリッジが MV 音声の取得�
 - HOT CUE の登録（空きに記憶）と In だけなら Sync は切れない
 - 広告中は動画に触らない
 
+## サイトごとの音声の取り方
+
+| サイト | 動画ID | 取り方 |
+|---|---|---|
+| YouTube | `jNQXAC9IVRw` | Bridge が yt-dlp で取得（ページからは音声を取り出せない配信方式のため） |
+| ニコニコ動画 | `nc:sm9` | 拡張機能（`page-audio.js`）がページ内で取得 → WebSocket で Bridge へ。だめなら yt-dlp |
+| BiliBili | `bl:BV1xx411c79H`（2つ目以降のパートは `_2`） | 同上 |
+
+- ページ内で取るので、ブラウザでログインして見られる動画ならそのまま使える。Cookie は Bridge に渡さない。yt-dlp を起動しない分だけ速い
+- 受け渡し: Bridge → `{"type":"need-audio","id"}`、拡張 → `audio-begin` / バイナリ（256KB 前後ずつ） / `audio-end`（失敗は `audio-fail`）。解析済みの動画では頼まない
+- AAC は、exe 版では Windows 標準の Media Foundation でデコード（`mfaudio.py`。Windows の N エディションは Media Feature Pack が必要）
+- ニコニコのプレイヤーは再生速度を約0.25秒ごとに戻すため、Sync 中は戻された直後に入れ直す。Sync を切ると速度は 1.0 倍に戻る
+
+### Bridge が必要な理由
+
+- YouTube の音声はページの中から取り出せない
+- Pro DJ Link は UDP 通信で、Chrome 拡張からは受信できない
+
 ## 注意
 
-- **実機（CDJ・本物の YouTube・マイク入力）では未検証です**。ProLink のパケット位置は公開仕様（dysentery）に基づきます
+- **実機（CDJ・本物の動画サイト・マイク入力）では未検証です**。ProLink のパケット位置は公開仕様（dysentery）に基づきます
 - 同じPCで rekordbox を起動していると ProLink のポート（50000〜50002）が衝突することがあります
 - ProLink は初めて ProLink モードに切り替えた時に起動します（Audio だけなら通信もスレッドも動きません）
 - 仮想CDJ番号は既定 7（`--prolink-device`）
+- 同じPCの別ソフトが DJ Link を受信している場合は、そのソフトから生パケットを `127.0.0.1:PORT` に転送してもらい、`--prolink-relay PORT`（exe 版は settings.json の `"prolink_relay_port"`）で受け取れます。この時ブリッジは自分では DJ Link に参加しません
 - Chrome のウィンドウが他のウィンドウに隠れると動画が間引かれます。キャプチャする場合は Chrome を `--disable-backgrounding-occluded-windows` 付きで起動
-- youtube.com から localhost への接続で「ローカルネットワークへのアクセス」の許可を求められたら許可してください
+- youtube.com / nicovideo.jp / bilibili.com から localhost への接続で「ローカルネットワークへのアクセス」の許可を求められたら許可してください
 - このフォルダで `python` を直接実行する時は `-B` を付けてください（`__pycache__` ができると Chrome が拡張を読み込めなくなります。bridge.py 自体は作らないようにしてあります）
 
 ## 位置が合わない時の診断

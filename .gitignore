@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+
+# 配布用 zip は GitHub Releases に置く
+*.zip
+
+# exe のビルド出力 (PyInstaller)
+build/
+dist/
+*.spec
+LipSyncBridge-dist/
+
+# 診断用の録音
+*.wav

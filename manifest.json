@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "YouTube In-Player Controller",
-  "version": "1.5",
-  "description": "YouTubeとニコニコ動画の再生画面内に、専用コントローラーを追加します。DJの出音 / Pro DJ Link にMVを自動追従させるリップシンク機能付き。",
+  "version": "1.6",
+  "description": "YouTube・ニコニコ動画・BiliBiliの再生画面内に、専用コントローラーを追加します。MIDIコントローラー対応。DJの出音 / Pro DJ Link にMVを自動追従させるリップシンク機能付き。",
   "permissions": [
     "storage"
   ],
   "host_permissions": [
     "*://*.youtube.com/*",
-    "*://*.nicovideo.jp/*"
+    "*://*.nicovideo.jp/*",
+    "*://www.bilibili.com/*"
   ],
   "action": {
     "default_popup": "popup.html"
@@ -16,10 +17,30 @@
   "content_scripts": [
     {
       "matches": [
-        "*://*.youtube.com/*",
         "*://*.nicovideo.jp/*"
       ],
       "js": [
+        "nico-seek.js"
+      ],
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://*.nicovideo.jp/*",
+        "*://www.bilibili.com/*"
+      ],
+      "js": [
+        "page-audio.js"
+      ]
+    },
+    {
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://*.nicovideo.jp/*",
+        "*://www.bilibili.com/*"
+      ],
+      "js": [
+        "midi-actions.js",
         "sync-core.js",
         "content.js"
       ]

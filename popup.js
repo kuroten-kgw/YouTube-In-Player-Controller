@@ -12,6 +12,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const quickLoopVal = document.getElementById('quick-loop-val');
   
   const nicoEnableCb = document.getElementById('nico-enable');
+  const biliEnableCb = document.getElementById('bili-enable');
   const syncEnableCb = document.getElementById('sync-enable');
   const syncJumpSlider = document.getElementById('sync-jump-slider');
   const syncJumpVal = document.getElementById('sync-jump-val');
@@ -34,6 +35,7 @@ document.addEventListener('DOMContentLoaded', () => {
       enableThirdRow: thirdRowEnableCb.checked,
       quickLoopTime: parseInt(quickLoopSlider.value, 10),
       enableNico: nicoEnableCb.checked,
+      enableBili: biliEnableCb.checked,
       enableSync: syncEnableCb.checked,
       syncJump: parseFloat(syncJumpSlider.value),
       syncMaxCorr: parseInt(syncCorrSlider.value, 10) / 100
@@ -47,6 +49,7 @@ document.addEventListener('DOMContentLoaded', () => {
     enableThirdRow: true,
     quickLoopTime: 10,
     enableNico: false,
+    enableBili: false,
     enableSync: false,
     syncJump: 0.6,
     syncMaxCorr: 0.08
@@ -62,6 +65,7 @@ document.addEventListener('DOMContentLoaded', () => {
     quickLoopVal.textContent = items.quickLoopTime;
     
     nicoEnableCb.checked = items.enableNico;
+    biliEnableCb.checked = items.enableBili;
 
     syncEnableCb.checked = items.enableSync;
     syncJumpSlider.value = items.syncJump;
@@ -73,6 +77,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   masterEnableCb.addEventListener('change', saveSettingsInstantly);
   nicoEnableCb.addEventListener('change', saveSettingsInstantly);
+  biliEnableCb.addEventListener('change', saveSettingsInstantly);
   thirdRowEnableCb.addEventListener('change', saveSettingsInstantly);
   syncEnableCb.addEventListener('change', () => { showSyncParts(); saveSettingsInstantly(); });
   syncJumpSlider.addEventListener('input', () => { syncJumpVal.textContent = parseFloat(syncJumpSlider.value).toFixed(1); saveSettingsInstantly(); });
@@ -130,4 +135,110 @@ document.addEventListener('DOMContentLoaded', () => {
       updateBtn.disabled = false;
     }
   });
+
+  // ---------- MIDI コントローラー (v1.6) ----------
+  const M = window.YpcMidi;
+  const midiEnableCb = document.getElementById('midi-enable');
+  const midiRange = document.getElementById('midi-range');
+  const midiInvert = document.getElementById('midi-invert');
+  const midiStatusEl = document.getElementById('midi-status');
+  const midiTable = document.getElementById('midi-table');
+  let midiMap = {}, midiLearn = null, learnTimer = null;
+  const KIND_TEXT = { abs: 'フェーダー/つまみ', rel: 'ジョグ/エンコーダー' };
+
+  const showMidiParts = () => {
+    document.getElementById('midi-settings').style.display = midiEnableCb.checked ? 'block' : 'none';
+  };
+  const saveMidi = () => chrome.storage.local.set({
+    midiEnable: midiEnableCb.checked,
+    midiSpeedRange: parseFloat(midiRange.value),
+    midiSpeedInvert: midiInvert.checked,
+  });
+  const showMidiStatus = (st) => {
+    midiStatusEl.classList.toggle('err', !!st && !st.ok);
+    if (!st) midiStatusEl.textContent = '動画ページを開くと接続状態が表示されます';
+    else if (!st.ok) midiStatusEl.textContent = st.err;
+    else if (!st.inputs.length) midiStatusEl.textContent = 'MIDI 機器が見つかりません (接続してからページを再読み込み)';
+    else midiStatusEl.textContent = '接続中: ' + st.inputs.join(', ');
+  };
+
+  const renderMidi = () => {
+    midiTable.textContent = '';
+    for (const g of M.ACTIONS) {
+      if (g.sync && !syncEnableCb.checked) continue;
+      const hr = midiTable.insertRow();
+      const th = document.createElement('th');
+      th.colSpan = 4; th.textContent = g.group;
+      hr.appendChild(th);
+      for (const [id, name, kind] of g.items) {
+        const r = midiTable.insertRow();
+        const c0 = r.insertCell();
+        c0.textContent = name;
+        if (KIND_TEXT[kind]) {
+          const k = document.createElement('div');
+          k.className = 'kind'; k.textContent = KIND_TEXT[kind];
+          c0.appendChild(k);
+        }
+        const c1 = r.insertCell();
+        const learning = midiLearn && midiLearn.action === id;
+        c1.className = 'as' + (learning ? ' wait' : midiMap[id] ? '' : ' none');
+        c1.textContent = learning ? '操作してください…' : midiMap[id] ? M.keyLabel(midiMap[id]) : '未割り当て';
+        const b = document.createElement('button');
+        b.className = 'mbtn' + (learning ? ' learn' : '');
+        b.textContent = learning ? '中止' : '割当';
+        b.addEventListener('click', () => startLearn(learning ? null : id));
+        r.insertCell().appendChild(b);
+        const x = document.createElement('button');
+        x.className = 'mbtn'; x.textContent = '×'; x.title = '割り当てを解除';
+        x.disabled = !midiMap[id];
+        x.style.visibility = midiMap[id] ? 'visible' : 'hidden';
+        x.addEventListener('click', () => {
+          const map = { ...midiMap }; delete map[id];
+          chrome.storage.local.set({ [M.MAP_KEY]: map });
+        });
+        r.insertCell().appendChild(x);
+      }
+    }
+  };
+
+  const startLearn = (id) => {
+    clearTimeout(learnTimer);
+    chrome.storage.local.set({ [M.LEARN_KEY]: id ? { action: id, t: Date.now() } : null });
+    if (id) learnTimer = setTimeout(() => {   // 反応が無い時
+      chrome.storage.local.get({ [M.LEARN_KEY]: null }, (it) => {
+        if (it[M.LEARN_KEY] && it[M.LEARN_KEY].action === id) {
+          chrome.storage.local.set({ [M.LEARN_KEY]: null });
+          midiStatusEl.classList.add('err');
+          midiStatusEl.textContent = '反応がありませんでした。動画ページを表示した状態で、MIDI が「接続中」になっているか確認してください。';
+        }
+      });
+    }, 20000);
+  };
+
+  chrome.storage.local.get({ midiEnable: false, midiSpeedRange: 0.08, midiSpeedInvert: false,
+                             [M.MAP_KEY]: {}, [M.STATUS_KEY]: null }, (it) => {
+    midiEnableCb.checked = it.midiEnable;
+    midiRange.value = String(it.midiSpeedRange);
+    if (midiRange.value === '') midiRange.value = '0.08';
+    midiInvert.checked = it.midiSpeedInvert;
+    midiMap = it[M.MAP_KEY] || {};
+    showMidiStatus(it[M.STATUS_KEY]);
+    showMidiParts();
+    renderMidi();
+  });
+  chrome.storage.onChanged.addListener((ch, area) => {
+    if (area !== 'local') return;
+    if (ch[M.MAP_KEY]) midiMap = ch[M.MAP_KEY].newValue || {};
+    if (ch[M.LEARN_KEY]) { midiLearn = ch[M.LEARN_KEY].newValue || null; if (!midiLearn) clearTimeout(learnTimer); }
+    if (ch[M.STATUS_KEY]) showMidiStatus(ch[M.STATUS_KEY].newValue);
+    if (ch[M.MAP_KEY] || ch[M.LEARN_KEY]) renderMidi();
+  });
+  midiEnableCb.addEventListener('change', () => { showMidiParts(); saveMidi(); });
+  midiRange.addEventListener('change', saveMidi);
+  midiInvert.addEventListener('change', saveMidi);
+  syncEnableCb.addEventListener('change', renderMidi);
+  document.getElementById('midi-clear-all').addEventListener('click', () => {
+    if (confirm('すべての MIDI 割り当てを解除しますか？')) chrome.storage.local.set({ [M.MAP_KEY]: {} });
+  });
+  window.addEventListener('unload', () => { if (midiLearn) chrome.storage.local.set({ [M.LEARN_KEY]: null }); });
 });

@@ -15,6 +15,7 @@
     seekCooldown: 0.6,// [s] シーク連打防止
     smooth: 0.25,     // 受信クロックの平滑化係数(ジッタ吸収)
     snap: 0.25,       // [s] 受信クロックがこれ以上飛んだら平滑化せず即採用
+    endHold: 0.3,     // [s] MV の終端の手前で止める余裕 (終端に着くと、広告や次の動画へ進んでしまう)
     minRate: 0.0625,
     maxRate: 4,
   };
@@ -22,6 +23,8 @@
   class SyncController {
     constructor(opts) {
       this.o = Object.assign({}, DEFAULTS, opts || {});
+      this.busy = this.o.busy || (() => false);
+      this.seek = this.o.seek || ((video, t) => { video.currentTime = t; });
       this.m = null;            // {pos, rate, t, playing}
       this.seekLead = 0.08;     // [s] シーク遅延の学習値(先回りしてシークする量)
       this.lastSeekAt = -1e9;
@@ -53,15 +56,28 @@
     tick(video, now, offset) {
       const o = this.o, m = this.m;
       if (!m || !video) return { state: 'idle' };
+      if (this.busy()) return { state: 'seeking' };   // 前の移動がまだ終わっていない
       const target = this.masterAt(now) + (offset || 0);
+      const end = video.duration > 1 && isFinite(video.duration) ? video.duration - o.endHold : Infinity;
 
       if (!m.playing) {
         if (!video.paused) video.pause();
-        if (!video.seeking && Math.abs(video.currentTime - target) > 0.04) video.currentTime = Math.max(0, target);
+        const to = clamp(target, 0, end);
+        if (!video.seeking && Math.abs(video.currentTime - to) > 0.04) this.seek(video, to);
         this.lastErr = video.currentTime - target;
         return { state: 'paused', err: this.lastErr, target };
       }
-      if (video.paused) { const p = video.play(); if (p && p.catch) p.catch(() => {}); }
+      // DJ の曲の方が長い: MV を終端の手前で止めて待つ。DJ 側が戻れば、また追従する
+      if (target >= end || (video.currentTime >= end && target > end - o.jump)) {
+        if (!video.paused) video.pause();
+        if (!video.seeking && Math.abs(video.currentTime - end) > 0.5) this.seek(video, end);
+        this.learnAt = 0;
+        return { state: 'end', target };
+      }
+
+      const play = () => { if (video.paused) { const p = video.play(); if (p && p.catch) p.catch(() => {}); } };
+      const far = Math.abs(video.currentTime - target) > o.jump && now - this.lastSeekAt > o.seekCooldown;
+      if (!far || video.seeking) play();   // 離れている時は、先に移動してから再生する (終端で再生を押すと次へ進むため)
       if (video.seeking) return { state: 'seeking', target };
 
       const err = video.currentTime - target; // +: 動画が進みすぎ
@@ -73,8 +89,9 @@
         if (Math.abs(err) < o.jump) this.seekLead = clamp(this.seekLead - err * 0.7, 0, 1.5);
       }
 
-      if (Math.abs(err) > o.jump && now - this.lastSeekAt > o.seekCooldown) {
-        video.currentTime = Math.max(0, target + this.seekLead * m.rate);
+      if (far) {
+        this.seek(video, clamp(target + this.seekLead * m.rate, 0, end));
+        if (!this.busy()) play();
         if (m.rate > 0) video.playbackRate = clamp(m.rate, o.minRate, o.maxRate);
         this.lastSeekAt = now;
         this.learnAt = now + 0.25 + this.seekLead;

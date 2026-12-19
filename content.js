@@ -7,14 +7,18 @@
   // ==========================================================
   const DEFAULTS = {
     masterEnable: true, uiPosition: 15, uiOpacity: 1.0,
-    enableThirdRow: true, quickLoopTime: 10, enableNico: false, autoLoop: false,
-    enableSync: false, syncJump: 0.6, syncMaxCorr: 0.08, syncPort: 8765
+    enableThirdRow: true, quickLoopTime: 10, enableNico: false, enableBili: false, autoLoop: false,
+    enableSync: false, syncJump: 0.6, syncMaxCorr: 0.08, syncPort: 8765,
+    midiEnable: false, midiSpeedRange: 0.08, midiSpeedInvert: false
   };
   let settings = { ...DEFAULTS };
   let settingsLoaded = false;
 
   const isYouTube = location.hostname.includes('youtube.com');
   const isNiconico = location.hostname.includes('nicovideo.jp');
+  const isBili = location.hostname.includes('bilibili.com');
+  // YouTube 以外のサイトは、設定で ON にした時だけ動かす
+  const siteEnabled = () => isYouTube || (isNiconico && settings.enableNico) || (isBili && settings.enableBili);
 
   const CUE_STORE_KEY = 'ypcCues';   // 動画ごとのホットキュー保存先
   const CUE_STORE_MAX = 300;         // 保存する動画数の上限 (古いものから削除)
@@ -46,14 +50,26 @@
   const isShorts = () => location.pathname.startsWith('/shorts/');
 
   function isPlayerPage() {
+    if (isBili) return !!biliId();
     if (!isYouTube) return true;
     return /^\/(watch|shorts\/|embed\/|live\/)/.test(location.pathname);
+  }
+
+  // BiliBili の動画ID: BV1xx411c79H / av123。複数パートの動画の2つ目以降は BV…_2
+  function biliId() {
+    const q = new URLSearchParams(location.search);
+    const m = location.pathname.match(/\/video\/(BV[0-9A-Za-z]{10}|av\d+)/) || (q.get('bvid') || '').match(/^(BV[0-9A-Za-z]{10})$/);
+    const p = parseInt(q.get('p'), 10);
+    return m ? m[1] + (p > 1 ? '_' + p : '') : null;
   }
 
   function getPlayer() {
     if (isYouTube) return document.getElementById(isShorts() ? 'shorts-player' : 'movie_player');
     const v = getVideo();
-    return v ? v.parentElement : null;
+    if (!v) return null;
+    // ニコニコ: 一時停止中などは動画の上に透明な層が重なるので、それも含む外枠に置く
+    const frame = isBili ? v.closest('.bpx-player-video-area') : isNiconico && v.closest('.Pressable')?.parentElement;
+    return frame || v.parentElement;
   }
 
   function findVideo() {
@@ -61,7 +77,11 @@
       const p = getPlayer();
       return p ? (p.querySelector('video.html5-main-video') || p.querySelector('video')) : null;
     }
-    // ニコニコ等: 画面上で一番大きい <video>
+    // ニコニコ: 本編の <video> (動画広告は別の <video> で重ねて表示される)
+    const main = isBili ? document.querySelector('.bpx-player-video-wrap video')
+      : isNiconico && document.querySelector('video[data-name="video-content"]');
+    if (main) return main;
+    // 見つからない時は、画面上で一番大きい <video>
     let best = null, bestArea = 0;
     for (const v of document.querySelectorAll('video')) {
       const area = v.offsetWidth * v.offsetHeight;
@@ -81,7 +101,46 @@
     return cachedVideo;
   }
 
+  // 再生位置の移動は必ずここを通す。ニコニコはプレイヤー自身の機能で動かす (nico-seek.js。直接書き換えるとシークバーが固まる)
+  let nicoSeekTo = 0, nicoSeekAt = -1e9;
+  // プレイヤーの移動が完了する前に再生を指示すると、シークバーが元の位置に残ってしまう → 完了を待つ
+  let nicoBusyUntil = -1e9;
+  const nicoBusy = () => performance.now() < nicoBusyUntil;
+  if (isNiconico) document.addEventListener('ypc-nico-seeked', () => { nicoBusyUntil = performance.now() + 40; });
+  function playAfterSeek(v) {
+    if (nicoBusy()) setTimeout(() => playAfterSeek(v), 30); else v.play().catch(() => {});
+  }
+  const nicoSeeking = () => performance.now() - nicoSeekAt < 500;   // 動き出したら 'seeking' で解除 (bindVideo)
+  function seekTo(v, t) {
+    t = Math.max(0, t);
+    if (isNiconico && v === cachedVideo) {
+      if (isFinite(v.duration)) t = Math.min(t, v.duration);   // これより先は「提供」画面になる
+      // 実際に動くまで少し (普段は約20ms) 掛かる。その間に同じ移動を繰り返さない
+      if (nicoSeeking() && Math.abs(t - nicoSeekTo) < 0.05) return;
+      nicoSeekTo = t; nicoSeekAt = performance.now();
+      if (!document.dispatchEvent(new CustomEvent('ypc-nico-seek', { detail: t, cancelable: true }))) { nicoBusyUntil = nicoSeekAt + 1000; return; }
+    }
+    v.currentTime = t;
+  }
+  // 移動が終わる前に続けて押された時は、移動先から数える (素早い連打でも押した回数だけ進む)
+  const posOf = (v) => (isNiconico && v === cachedVideo && nicoSeeking() ? nicoSeekTo : v.currentTime);
+  // ループで終端に触れない余裕。ニコニコは終端に着くと「提供」画面や広告に切り替わる
+  const END_MARGIN = isNiconico ? 0.15 : 0.05;
+
+  // ニコニコの動画広告: 本編と別の <video> が大きく表示されている間 (読み込み中も含む)
+  let nicoAd = false, nicoAdAt = -1e9;
+  function isNicoAd() {
+    const now = performance.now();
+    if (now - nicoAdAt < 200) return nicoAd;   // 同期中は毎秒50回呼ばれるので、調べるのは5回/秒まで
+    nicoAdAt = now;
+    const main = getVideo();
+    nicoAd = [...document.querySelectorAll('video')].some(v =>
+      v !== main && !v.ended && v.currentSrc && v.offsetWidth > 200 && v.offsetHeight > 100);
+    return nicoAd;
+  }
+
   function isAd() {
+    if (isNiconico) return isNicoAd();
     if (!isYouTube) return false;
     // 広告状態は MutationObserver が追跡済み。監視中のプレイヤーが生きていればそれを使う
     if (adObservedPlayer && adObservedPlayer.isConnected) return lastAdState;
@@ -97,6 +156,7 @@
       const m = location.pathname.match(/^\/(?:shorts|embed|live)\/([\w-]+)/);
       return m ? 'yt:' + m[1] : null;
     }
+    if (isBili) return biliId() ? 'bl:' + biliId() : null;
     const m = location.pathname.match(/\/watch\/(\w+)/);
     return m ? 'nc:' + m[1] : 'url:' + location.pathname;
   }
@@ -119,8 +179,8 @@
     const v = getVideo();
     if (e.target !== v || isAd()) return;
     e.stopImmediatePropagation();
-    v.currentTime = 0;
-    v.play().catch(() => {});
+    seekTo(v, 0);
+    playAfterSeek(v);
   }, true);
 
   // 広告の開始/終了を検知
@@ -141,7 +201,13 @@
   // ==========================================================
   function checkAB(video, t) {
     if (loopA === null || loopB === null || video.seeking || isAd()) return;
-    if (t >= loopB) video.currentTime = loopA;
+    if (t >= loopB) seekTo(video, loopA);
+  }
+  const hasAB = () => loopA !== null && loopB !== null;
+  // ニコニコは <video> の loop が効かないので、終端の直前で先頭へ戻す (同期中は sync-core.js が終端の手前で止める)
+  const nicoLoop = () => isNiconico && settings.autoLoop && settingsLoaded && siteEnabled() && settings.masterEnable && !Sync.on;
+  function checkNicoLoop(v, t) {
+    if (nicoLoop() && !v.paused && !v.seeking && v.duration > 1 && t >= v.duration - END_MARGIN && !isAd()) seekTo(v, 0);
   }
 
   // フレーム単位で B を監視 (timeupdate は 0.25 秒間隔なので精度が悪い)
@@ -150,8 +216,9 @@
     if (!v || rvfcActive || !v.requestVideoFrameCallback) return;
     rvfcActive = true;
     const cb = (now, meta) => {
-      if (loopA === null || loopB === null || getVideo() !== v) { rvfcActive = false; return; }
+      if (!(hasAB() || nicoLoop()) || getVideo() !== v) { rvfcActive = false; return; }
       checkAB(v, meta.mediaTime);
+      checkNicoLoop(v, meta.mediaTime);
       v.requestVideoFrameCallback(cb);
     };
     v.requestVideoFrameCallback(cb);
@@ -178,7 +245,7 @@
     syncManual();
     loopA = v.currentTime;
     let b = loopA + settings.quickLoopTime;
-    if (isFinite(v.duration) && v.duration > 0) b = Math.min(b, v.duration - 0.05);  // 終端を越えない
+    if (isFinite(v.duration) && v.duration > 0) b = Math.min(b, v.duration - END_MARGIN);  // 終端を越えない
     loopB = b > loopA ? b : null;
     updateLoopUI(); startFrameWatch();
   }
@@ -220,7 +287,7 @@
 
   function triggerCue(n) {
     const v = getVideo(); if (!v || isAd()) return;
-    if (hotCues[n] !== null) { syncManual(); v.currentTime = hotCues[n]; }
+    if (hotCues[n] !== null) { syncManual(); seekTo(v, hotCues[n]); }
     else { hotCues[n] = v.currentTime; updateCueUI(n); saveCues(); }
   }
 
@@ -255,7 +322,7 @@
     // 一時停止中・裏タブ・読み込み中は直接シーク
     if (v.paused || document.hidden || v.readyState < 2) {
       finishSmoothSeek();
-      v.currentTime = Math.max(0, v.currentTime + amount);
+      seekTo(v, posOf(v) + amount);
       return;
     }
     const dir = Math.sign(amount);
@@ -266,7 +333,7 @@
     const diff = temp - originalSpeed;
     if ((dir > 0 && diff <= 0) || (dir < 0 && diff >= 0)) {
       finishSmoothSeek();
-      v.currentTime += amount;
+      seekTo(v, posOf(v) + amount);
       return;
     }
     const ms = (amount / diff) * 1000;
@@ -292,12 +359,40 @@
     last: { state: 'off' }, note: '', src: null, offsets: {}, offsetsLoaded: false, subscribed: false,
   };
   const syncNow = () => performance.now() / 1000;
-  const syncAvailable = () => isYouTube && settingsLoaded && settings.masterEnable && settings.enableSync;
-  const syncVideoId = () => (currentVideoKey && currentVideoKey.startsWith('yt:') ? currentVideoKey.slice(3) : null);
+  const syncAvailable = () => siteEnabled() && settingsLoaded && settings.masterEnable && settings.enableSync;
+  // bridge へ送る動画ID: YouTube は ID のまま、ニコニコは "nc:sm9"、BiliBili は "bl:BV…" の形
+  const syncVideoId = () => (!currentVideoKey ? null : currentVideoKey.startsWith('yt:') ? currentVideoKey.slice(3)
+    : /^(nc|bl):/.test(currentVideoKey) ? currentVideoKey : null);
   const syncSrc = () => Sync.src || 'audio';
   const syncOfsKey = () => syncSrc() + ':' + currentVideoKey;
   const syncGetOffset = () => Sync.offsets[syncOfsKey()] || 0;
   const syncSend = (o) => { if (Sync.ws && Sync.ws.readyState === 1) Sync.ws.send(JSON.stringify(o)); };
+
+  // いまの動画を bridge に知らせる。push: 音声をこのページから渡せる (ニコニコ / BiliBili)
+  function syncSendVideo() {
+    const id = syncVideoId();
+    syncSend({ type: 'video', id, push: !!(id && /^(nc|bl):/.test(id) && globalThis.YpcPageAudio) });
+  }
+  // bridge に頼まれたら、このページ(=ログイン状態)で音声を取って渡す
+  let pushing = null;
+  async function syncPushAudio(id) {
+    const ws = Sync.ws;
+    if (!globalThis.YpcPageAudio || id !== syncVideoId() || pushing === id) return;
+    pushing = id;
+    const send = (o) => { if (ws.readyState === 1) ws.send(o); };
+    const cancelled = () => Sync.ws !== ws || ws.readyState !== 1 || syncVideoId() !== id;
+    try {
+      send(JSON.stringify({ type: 'audio-begin', id }));
+      await YpcPageAudio.fetchAudio(id, (part) => {
+        for (let i = 0; i < part.length; i += 524288) send(part.subarray(i, i + 524288));
+      }, cancelled);
+      send(JSON.stringify({ type: 'audio-end', id }));
+    } catch (e) {
+      send(JSON.stringify({ type: 'audio-fail', id, reason: String(e && e.message || e).slice(0, 200) }));
+    } finally {
+      if (pushing === id) pushing = null;
+    }
+  }
 
   function syncSetOffset(v) {
     const key = syncOfsKey();
@@ -319,7 +414,7 @@
     Sync.ws = ws;
     ws.onopen = () => {
       Sync.connected = true; Sync.subscribed = false;
-      syncSend({ type: 'video', id: syncVideoId() });   // OFF でも MV 音声の解析は先に始めてもらう
+      syncSendVideo();   // OFF でも MV 音声の解析は先に始めてもらう
       syncSubscribe();
       updateSyncUI(true);
     };
@@ -331,7 +426,8 @@
     ws.onerror = () => {};
     ws.onmessage = (e) => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.type === 'state') { Sync.src = m.src; updateSyncUI(true); }
+      if (m.type === 'need-audio') syncPushAudio(m.id);
+      else if (m.type === 'state') { Sync.src = m.src; updateSyncUI(true); }
       else if (m.type === 'clock' && Sync.on) { Sync.clock = m; Sync.src = m.src; Sync.ctl.onClock(m, syncNow()); }
     };
   }
@@ -353,7 +449,7 @@
 
   function syncVideoChanged() {
     if (Sync.ctl) { Sync.ctl.lastSeekAt = -1e9; Sync.ctl.learnAt = 0; }
-    syncSend({ type: 'video', id: syncVideoId() });
+    syncSendVideo();
     updateSyncUI(true);
   }
 
@@ -365,7 +461,7 @@
     if (on) {
       finishSmoothSeek();
       clearLoop();
-      Sync.ctl = new LipSyncCore.SyncController({ jump: settings.syncJump, maxCorr: settings.syncMaxCorr });
+      Sync.ctl = new LipSyncCore.SyncController({ jump: settings.syncJump, maxCorr: settings.syncMaxCorr, seek: seekTo, busy: nicoBusy });
       Sync.clock = null;
       syncConnect();
       clearInterval(Sync.timer);
@@ -393,7 +489,14 @@
     if (isAd()) { Sync.last = { state: 'ad' }; return; }
     // hold: 音声がまだ合っていない → 動画には触らない
     // ProLink で未対応付けの時も、手動合わせ(Tap)をしていない限り DJ 曲の時間では動かさない
-    if (c.hold || (c.mapped === false && !(syncOfsKey() in Sync.offsets))) { Sync.last = { state: 'hold' }; return; }
+    if (c.hold || (c.mapped === false && !(syncOfsKey() in Sync.offsets))) {
+      Sync.last = { state: 'hold' };
+      // 自由に再生されている間に終端へ着くと、ニコニコは「提供」画面や広告に切り替わる → 手前で止める (ループONなら先頭へ)
+      if (isNiconico && !v.paused && !v.seeking && v.duration > 1 && v.currentTime >= v.duration - 0.3) {
+        if (settings.autoLoop) seekTo(v, 0); else v.pause();
+      }
+      return;
+    }
     Sync.last = Sync.ctl.tick(v, syncNow(), syncGetOffset());
   }
 
@@ -420,12 +523,19 @@
     boundVideos.add(v);
 
     v.addEventListener('loadedmetadata', () => { checkVideoChange(); applyLoopState(); });
-    v.addEventListener('play', () => { applyLoopState(); updatePlayUI(); if (loopA !== null && loopB !== null) startFrameWatch(); });
+    v.addEventListener('play', () => { applyLoopState(); updatePlayUI(); if (hasAB() || nicoLoop()) startFrameWatch(); });
     v.addEventListener('pause', updatePlayUI);
+    if (isNiconico) v.addEventListener('seeking', () => { if (Math.abs(v.currentTime - nicoSeekTo) < 0.05) nicoSeekAt = -1e9; });
     v.addEventListener('timeupdate', () => {
       if (v !== cachedVideo) return;
-      if (loopA !== null && loopB !== null) checkAB(v, v.currentTime);  // 裏タブなど rVFC が止まる時の保険
+      if (hasAB()) checkAB(v, v.currentTime);  // 裏タブなど rVFC が止まる時の保険
+      if (nicoLoop()) { checkNicoLoop(v, v.currentTime); startFrameWatch(); }
       if (settings.autoLoop && !v.loop && !isAd()) v.loop = true;     // YouTube に外されたら戻す
+    });
+    v.addEventListener('ratechange', () => {
+      // ニコニコのプレイヤーは再生速度を約0.25秒ごとに自分の設定へ戻す → 同期中は直後に入れ直す
+      const r = Sync.last.rate;
+      if (isNiconico && Sync.on && v === cachedVideo && r && Math.abs(v.playbackRate - r) > 0.0015) v.playbackRate = r;
     });
     v.addEventListener('ratechange', () => { if (originalSpeed === null) updateSpeedUI(); });
     applyLoopState();
@@ -455,6 +565,26 @@
     ui.speedDisplay.textContent = txt + 'x';
     ui.speedSlider.value = v.playbackRate;
   }
+  // 速度変更 (ボタン/スライダー/MIDI 共通)。fine=true は MIDI フェーダー用に 0.001 刻み
+  const currentSpeed = () => originalSpeed !== null ? originalSpeed : (getVideo()?.playbackRate ?? 1);
+  function setSpeed(s, fine) {
+    syncManual();
+    s = Math.min(4.0, Math.max(0.1, fine ? Math.round(s * 1000) / 1000 : Math.round(s * 100) / 100));
+    const v = getVideo(); if (!v) return;
+    if (originalSpeed !== null) originalSpeed = s; else v.playbackRate = s;
+    if (ui && ui.speedDisplay) {
+      shownSpeed = s.toFixed(2);
+      ui.speedDisplay.textContent = shownSpeed + 'x';
+      ui.speedSlider.value = s;
+    }
+  }
+  function toggleAutoLoop() {
+    settings.autoLoop = !settings.autoLoop;
+    storageSet({ autoLoop: settings.autoLoop });
+    const v = getVideo();
+    if (v) v.loop = settings.autoLoop && !isAd();
+    updateLoopBtnUI();
+  }
   function updateLoopBtnUI() {
     const b = $('#ypc-loop-toggle'); if (!b) return;
     b.textContent = settings.autoLoop ? 'Loop: ON' : 'Loop: OFF';
@@ -462,25 +592,31 @@
   }
 
   const fmtOfs = (x) => (x >= 0 ? '+' : '') + x.toFixed(2) + 's';
-  let shownSyncStatus = null;
+  // 同じ文字なら書き換えない (書くだけでブラウザの再レイアウトが走るため)
+  const setText = (el, t) => { if (el.textContent !== t) el.textContent = t; };
   function updateSyncUI(force) {
     if (!ui || !ui.syncStatus) return;
     // コントローラーが見えていない時は書き換えない
     if (!force && !ui.player.matches(':hover')) return;
     const btn = ui.syncBtn, c = Sync.clock, L = Sync.last;
-    btn.textContent = Sync.on ? 'Sync: ON' : 'Sync: OFF';
+    setText(btn, Sync.on ? 'Sync: ON' : 'Sync: OFF');
     btn.classList.toggle('active-sync', Sync.on);
-    ui.syncSrcBtn.textContent = syncSrc() === 'prolink' ? 'ProLink' : 'Audio';
-    ui.syncOfs.textContent = fmtOfs(syncGetOffset());
+    setText(ui.syncSrcBtn, syncSrc() === 'prolink' ? 'ProLink' : 'Audio');
+    setText(ui.syncOfs, fmtOfs(syncGetOffset()));
     let s;
     if (!Sync.connected) s = 'bridge 未接続';
     else if (!Sync.on) s = Sync.note || '待機中';
     else if (!c) s = '受信待ち';
-    else if (/ref:[^ ]*:error/.test(c.info || '')) s = 'MV音声の取得に失敗 (Alt+R で再試行)';
+    // ProLink + Tap で手動合わせ中(L.err あり)なら、音声が無くても追従状態の方を出す
+    else if (/ref:[^ ]*:error/.test(c.info || '') && L.err == null) {
+      s = /login required|log ?in|premium|members?.only|payment|purchase/i.test(c.info)
+        ? '音声を取得できません (サイトにログインして再読み込み)' : 'MV音声の取得に失敗 (Alt+R で再試行)';
+    }
     else if (L.state === 'hold') s = c.src === 'prolink' && c.mapped === false ? '音声で対応付け中' : (/ref:[^ ]*:loading/.test(c.info || '') ? 'MV音声を解析中' : '音声を照合中');
     else if (L.state === 'ad') s = '広告中';
+    else if (L.state === 'end') s = 'MVの終わりで待機中';
     else s = `${L.state === 'lock' ? '● LOCK' : L.state === 'jump' ? '↷ JUMP' : L.state === 'paused' ? '❚❚' : '◐ 追従'} ${L.err != null ? Math.round(L.err * 1000) + 'ms' : ''} x${(c.rate || 0).toFixed(3)}${c.deck ? ' D' + c.deck : ''}`;
-    if (s !== shownSyncStatus) { shownSyncStatus = s; ui.syncStatus.textContent = s; }
+    setText(ui.syncStatus, s);
   }
 
   function updateUIPosition() {
@@ -502,7 +638,7 @@
     // backdrop-filter は表示中だけ掛ける (透明でも動画の毎フレーム再描画で GPU を使うため)
     style.textContent = `
       #ypc-container {
-        position: absolute; bottom: 60px; left: 50%;
+        position: absolute; top: auto; bottom: 60px; left: 50%; height: auto; cursor: default;
         transform: translateX(-50%); transform-origin: bottom center;
         z-index: 9999; background: rgba(28, 28, 28, 0.85);
         color: #eee; padding: 12px 20px; border-radius: 8px;
@@ -512,7 +648,7 @@
         box-shadow: 0 4px 10px rgba(0,0,0,0.5); border: 1px solid rgba(255,255,255,0.1);
         width: max-content;
       }
-      .ypc-host:hover #ypc-container, #ypc-container:hover { opacity: var(--ypc-hover-opacity, 1.0); backdrop-filter: blur(4px); }
+      .ypc-host:hover #ypc-container, :hover > #ypc-container, #ypc-container:hover { opacity: var(--ypc-hover-opacity, 1.0); backdrop-filter: blur(4px); }
       .ypc-row { display: flex; align-items: center; justify-content: flex-start; gap: 20px; width: 100%; }
       .ypc-group { display: flex; align-items: center; gap: 6px; }
       .ypc-label { font-weight: 500; margin-right: 4px; color: #aaa; }
@@ -547,7 +683,7 @@
     ui.player.classList.remove('ypc-host');
     ui.container.remove();
     ui = null;
-    shownSpeed = null; shownSyncStatus = null;
+    shownSpeed = null;
   }
 
   function buildUI(player) {
@@ -557,7 +693,8 @@
     ['click', 'mousedown', 'dblclick', 'touchstart', 'contextmenu', 'wheel'].forEach(t =>
       container.addEventListener(t, (e) => e.stopPropagation()));
 
-    const speedUI = isYouTube ? `
+    // ニコニコは再生速度をプレイヤーに戻されるので、速度の操作は出さない
+    const speedUI = isYouTube || isBili ? `
       <div class="ypc-group">
         <span class="ypc-label">Speed:</span>
         <button class="ypc-btn" id="ypc-speed-down">-0.01</button>
@@ -567,7 +704,7 @@
         <button class="ypc-btn" id="ypc-speed-reset">Reset</button>
       </div>` : '';
 
-    const syncUI = isYouTube ? `
+    const syncUI = isYouTube || isNiconico || isBili ? `
       <div class="ypc-row ypc-row-sync" style="border-top: 1px solid rgba(255,255,255,0.1); padding-top: 10px; margin-top: -5px;">
         <div class="ypc-group">
           <span class="ypc-label" title="DJの出音 / Pro DJ Link にMVを自動追従&#10;Alt+Y: ON/OFF">LipSync:</span>
@@ -600,7 +737,7 @@
       </div>
       <div class="ypc-row">
         ${speedUI}
-        <div class="${isYouTube ? 'ypc-group ypc-loop-group-yt' : 'ypc-group'}">
+        <div class="${speedUI ? 'ypc-group ypc-loop-group-yt' : 'ypc-group'}">
           <button class="ypc-btn" id="ypc-loop-toggle" style="min-width: 90px;">Loop: OFF</button>
         </div>
       </div>
@@ -658,11 +795,11 @@
     // --- ボタン (押した時点の動画を毎回取得する) ---
     const on = (sel, fn) => container.querySelector(sel)?.addEventListener('click', fn);
     on('#ypc-play-pause', () => { const v = getVideo(); if (v) { syncManual(); v.paused ? v.play() : v.pause(); } });
-    on('#ypc-seek-start', () => { const v = getVideo(); if (v) { syncManual(); v.currentTime = 0; } });
+    on('#ypc-seek-start', () => { const v = getVideo(); if (v) { syncManual(); seekTo(v, 0); } });
     container.querySelectorAll('.ypc-seek').forEach(btn => btn.addEventListener('click', () => {
       const val = parseFloat(btn.dataset.val);
       if (Math.abs(val) <= 0.2) nudge(val);
-      else { const v = getVideo(); if (v) { syncManual(); v.currentTime = Math.max(0, v.currentTime + val); } }
+      else { const v = getVideo(); if (v) { syncManual(); seekTo(v, posOf(v) + val); } }
     }));
     on('#ypc-loop-a', setIn);
     on('#ypc-loop-b', setOut);
@@ -673,32 +810,18 @@
       btn.addEventListener('click', () => triggerCue(n));
       btn.addEventListener('contextmenu', (e) => { e.preventDefault(); clearCue(n); });
     });
-    on('#ypc-loop-toggle', () => {
-      settings.autoLoop = !settings.autoLoop;
-      storageSet({ autoLoop: settings.autoLoop });
-      const v = getVideo();
-      if (v) v.loop = settings.autoLoop && !isAd();
-      updateLoopBtnUI();
-    });
+    on('#ypc-loop-toggle', toggleAutoLoop);
 
-    if (isYouTube) {
-      const slider = ui.speedSlider, display = ui.speedDisplay;
-      const current = () => originalSpeed !== null ? originalSpeed : (getVideo()?.playbackRate ?? 1);
-      const setSpeed = (s) => {
-        syncManual();
-        s = Math.min(4.0, Math.max(0.1, Math.round(s * 100) / 100));
-        const v = getVideo(); if (!v) return;
-        if (originalSpeed !== null) originalSpeed = s; else v.playbackRate = s;
-        shownSpeed = s.toFixed(2);
-        display.textContent = shownSpeed + 'x';
-        slider.value = s;
-      };
+    if (speedUI) {
+      const slider = ui.speedSlider, current = currentSpeed;
       slider.addEventListener('input', (e) => setSpeed(parseFloat(e.target.value)));
       on('#ypc-speed-reset', () => setSpeed(1.0));
       on('#ypc-speed-down', () => setSpeed(current() - 0.01));
       on('#ypc-speed-up', () => setSpeed(current() + 0.01));
       slider.addEventListener('wheel', (e) => { e.preventDefault(); setSpeed(current() + (e.deltaY < 0 ? 0.01 : -0.01)); }, { passive: false });
+    }
 
+    if (syncUI) {
       on('#ypc-sync-toggle', () => setSyncOn(!Sync.on));
       on('#ypc-sync-src', () => syncSend({ type: 'source', value: syncSrc() === 'audio' ? 'prolink' : 'audio' }));
       on('#ypc-sync-ofs-down', () => syncAddOffset(-0.02));
@@ -719,12 +842,12 @@
   let tickTimer = null;
   function ensureUI() {
     if (!alive()) {   // 拡張機能が再読み込みされた古いスクリプト
-      clearInterval(tickTimer); clearInterval(Sync.timer); syncDisconnect();
+      clearInterval(tickTimer); clearInterval(Sync.timer); syncDisconnect(); midiClose();
       return;
     }
     if (!settingsLoaded) return;
 
-    const enabled = settings.masterEnable && isPlayerPage() && !(isNiconico && !settings.enableNico);
+    const enabled = settings.masterEnable && isPlayerPage() && siteEnabled();
     if (!enabled) { removeUI(); return; }
 
     const player = getPlayer(), video = refreshVideo();
@@ -737,6 +860,7 @@
     if (ui && ui.player === player && ui.container.isConnected) return;
     removeUI();
     buildUI(player);
+    if (document.hasFocus()) midiClaim();
   }
 
   tickTimer = setInterval(ensureUI, 1000);
@@ -798,15 +922,204 @@
       }
       default: handled = false;
     }
-    if (handled) { e.preventDefault(); e.stopPropagation(); }
+    if (handled) {
+      e.preventDefault(); e.stopPropagation();
+      // BiliBili は Q/W/E が「いいね/コイン/お気に入り」。押した時も離した時も、サイト側には渡さない
+      if (isBili) { e.stopImmediatePropagation(); heldKeys.add(e.code); }
+    }
   }, { capture: true });
+  const heldKeys = new Set();
+  if (isBili) {
+    document.addEventListener('keyup', (e) => { if (heldKeys.delete(e.code)) { e.preventDefault(); e.stopImmediatePropagation(); } }, { capture: true });
+  }
+
+  // ==========================================================
+  //  MIDI コントローラー (v1.6)
+  //   設定で ON の時だけ Web MIDI を開く (OFF の時は何も動かない)
+  //   割り当ては popup の「MIDI 割り当て」で、押した/回したコントロールを覚えさせる (storage 経由)
+  //   YouTube のタブが複数ある時は、最後に表示/操作したタブだけが反応する
+  // ==========================================================
+  const M = globalThis.YpcMidi;
+  const Midi = { access: null, opening: false, map: {}, byKey: new Map(), last: new Map(), owner: null,
+                 me: Math.random().toString(36).slice(2), learn: null, jog: 0, jogTimer: null, status: '' };
+  const JOG_STEP = 0.01;        // ジョグ 1目盛りあたりの秒数
+  const OFS_JOG_STEP = 0.005;   // 補正値つまみ 1目盛りあたりの秒数
+
+  function midiSetMap(map) {
+    Midi.map = map || {};
+    Midi.byKey = new Map();
+    for (const [act, key] of Object.entries(Midi.map)) {
+      if (!Midi.byKey.has(key)) Midi.byKey.set(key, []);
+      Midi.byKey.get(key).push(act);
+    }
+  }
+  const midiWanted = () => settingsLoaded && settings.masterEnable && settings.midiEnable && !!M;
+  // このタブが MIDI に反応するか (動画ページ + 表示中 + 最後に使われたタブ)
+  const midiIsMine = () => midiWanted() && !!ui && document.visibilityState === 'visible' &&
+                           (Midi.owner === null || Midi.owner === Midi.me);
+  function midiClaim() {
+    if (!midiWanted() || !ui || document.visibilityState !== 'visible' || Midi.owner === Midi.me) return;
+    Midi.owner = Midi.me;
+    storageSet({ [M.OWNER_KEY]: Midi.me });
+  }
+  function midiReport(o) {   // popup に接続状態を見せる (変わった時だけ書く)
+    const s = JSON.stringify(o);
+    if (s === Midi.status) return;
+    Midi.status = s;
+    storageSet({ [M.STATUS_KEY]: o });
+  }
+  function midiHook() {
+    if (!Midi.access) return;
+    const names = [];
+    for (const i of Midi.access.inputs.values()) {
+      i.onmidimessage = midiOnMessage;
+      if (i.state === 'connected') names.push(i.name);
+    }
+    midiReport({ ok: true, inputs: names });
+  }
+  async function midiApply() {
+    if (!midiWanted()) { midiClose(); return; }
+    if (Midi.access || Midi.opening) return;
+    if (!navigator.requestMIDIAccess) { midiReport({ ok: false, err: 'このブラウザは Web MIDI に対応していません' }); return; }
+    Midi.opening = true;
+    try {
+      const acc = await navigator.requestMIDIAccess({ sysex: false });
+      Midi.access = acc;
+      acc.onstatechange = midiHook;
+      midiHook();
+      if (!midiWanted()) midiClose();
+    } catch {
+      midiReport({ ok: false, err: 'YouTube で MIDI の使用が許可されていません。アドレスバー左のアイコン →「サイトの設定」→ MIDI デバイスを「許可」にして、ページを再読み込みしてください' });
+    } finally {
+      Midi.opening = false;
+    }
+  }
+  function midiClose() {
+    if (!Midi.access) return;
+    for (const i of Midi.access.inputs.values()) { i.onmidimessage = null; try { i.close(); } catch {} }
+    Midi.access.onstatechange = null;
+    Midi.access = null;
+  }
+
+  function midiOnMessage(e) {
+    const d = e.data;
+    if (!d || d.length < 2 || !midiIsMine()) return;
+    const st = d[0] & 0xf0, ch = d[0] & 0x0f;
+    let key, val, press = false;
+    if (st === 0x90 || st === 0x80) {
+      key = `n:${ch}:${d[1]}`;
+      press = st === 0x90 && d[2] > 0;
+      val = press ? d[2] : 0;
+    } else if (st === 0xb0) {
+      key = `c:${ch}:${d[1]}`;
+      val = d[2];
+    } else if (st === 0xe0) {
+      key = `p:${ch}:0`;
+      val = (d[2] << 7) | d[1];
+    } else return;
+
+    // 学習中: 最初に届いた操作をその機能に割り当てる (ノートオフ/ボタンを離した時の 0 は無視)
+    if (Midi.learn) {
+      if (Date.now() - Midi.learn.t > 30000) { Midi.learn = null; }
+      else if (key[0] !== 'n' || press) {
+        const act = Midi.learn.action, map = { ...Midi.map };
+        for (const a of Object.keys(map)) if (map[a] === key) delete map[a];   // 同じコントロールの割り当ては1つだけ
+        map[act] = key;
+        Midi.learn = null;
+        midiSetMap(map);
+        storageSet({ [M.MAP_KEY]: map, [M.LEARN_KEY]: null });
+        Midi.last.set(key, val);
+        return;
+      }
+    }
+
+    const acts = Midi.byKey.get(key);
+    const prev = Midi.last.get(key);
+    Midi.last.set(key, val);
+    if (!acts) return;
+    for (const act of acts) {
+      const kind = M.KIND[act];
+      if (kind === 'btn') {
+        // ノート: 押した時 / CC: 64 以上になった瞬間 (押すと 127、離すと 0 を送る機種が多い)
+        if (key[0] === 'n' ? press : key[0] === 'c' && val >= 64 && !(prev >= 64)) midiAction(act);
+      } else if (kind === 'abs') {
+        if (key[0] === 'c') midiAction(act, val === 64 ? 0 : Math.max(-1, Math.min(1, (val - 64) / 63)), val / 127);
+        else if (key[0] === 'p') midiAction(act, Math.max(-1, Math.min(1, (val - 8192) / 8191)), val / 16383);
+      } else if (kind === 'rel' && key[0] === 'c') {
+        // エンコーダー: 64±n 方式 (Pioneer 等) と 1〜63 / 127〜65 方式 (2の補数) の両方に対応
+        const delta = val >= 32 && val <= 96 ? val - 64 : val < 64 ? val : val - 128;
+        if (delta) midiAction(act, delta);
+      }
+    }
+  }
+
+  function midiJogFlush() {   // ジョグは 40ms ごとにまとめて1回だけシーク (毎メッセージだと重い)
+    Midi.jogTimer = null;
+    const v = getVideo(), dt = Midi.jog * JOG_STEP;
+    Midi.jog = 0;
+    if (!v || !dt) return;
+    syncManual();
+    seekTo(v, Math.min(isFinite(v.duration) ? v.duration - END_MARGIN : Infinity, posOf(v) + dt));
+  }
+
+  function midiAction(act, x, x01) {
+    const v = getVideo();
+    const sync = act.startsWith('sync') || act === 'relock';
+    if (sync && !syncAvailable()) return;
+    switch (act) {
+      case 'play': if (v) { syncManual(); v.paused ? v.play() : v.pause(); } break;
+      case 'start': if (v) { syncManual(); seekTo(v, 0); } break;
+      case 'seek-5': case 'seek+5': case 'seek-1': case 'seek+1':
+        if (v) { syncManual(); seekTo(v, posOf(v) + parseFloat(act.slice(4))); }
+        break;
+      case 'nudge-': nudge(-0.1); break;
+      case 'nudge+': nudge(0.1); break;
+      case 'jog':
+        Midi.jog += x;
+        if (!Midi.jogTimer) Midi.jogTimer = setTimeout(midiJogFlush, 40);
+        break;
+      case 'volume': if (v) { v.volume = Math.max(0, Math.min(1, x01)); if (x01 > 0) v.muted = false; } break;
+      case 'speed-': setSpeed(currentSpeed() - 0.01); break;
+      case 'speed+': setSpeed(currentSpeed() + 0.01); break;
+      case 'speedReset': setSpeed(1.0); break;
+      case 'speedFader': setSpeed(1 + (settings.midiSpeedInvert ? -x : x) * settings.midiSpeedRange, true); break;
+      case 'loop': toggleAutoLoop(); break;
+      case 'abIn': setIn(); break;
+      case 'abOut': setOut(); break;
+      case 'abQuick': setQuickLoop(); break;
+      case 'abClear': clearLoop(); break;
+      case 'cue1': case 'cue2': case 'cue3': triggerCue(+act.slice(3)); break;
+      case 'sync': setSyncOn(!Sync.on); break;
+      case 'syncSrc': syncSend({ type: 'source', value: syncSrc() === 'audio' ? 'prolink' : 'audio' }); break;
+      case 'syncTap': syncTap(); break;
+      case 'syncOfs-': syncAddOffset(-0.02); break;
+      case 'syncOfs+': syncAddOffset(0.02); break;
+      case 'syncOfsJog': syncAddOffset(x * OFS_JOG_STEP); break;
+      case 'relock': syncSend({ type: 'relock' }); break;
+    }
+  }
+
+  // 最後に表示/操作したタブが MIDI を受け持つ
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') midiClaim(); });
+  window.addEventListener('focus', midiClaim);
+  document.addEventListener('pointerdown', midiClaim, true);
+  window.addEventListener('pagehide', () => {
+    if (Midi.owner === Midi.me && alive()) try { chrome.storage.local.remove(M.OWNER_KEY); } catch {}
+  });
 
   // ==========================================================
   //  設定の読み込み / 変更反映
   // ==========================================================
-  chrome.storage.local.get({ ...DEFAULTS, [SYNC_OFS_KEY]: {} }, (items) => {
+  const midiKeys = M ? { [M.MAP_KEY]: {}, [M.OWNER_KEY]: null, [M.LEARN_KEY]: null } : {};
+  chrome.storage.local.get({ ...DEFAULTS, [SYNC_OFS_KEY]: {}, ...midiKeys }, (items) => {
     Sync.offsets = items[SYNC_OFS_KEY] || {};
     delete items[SYNC_OFS_KEY];
+    if (M) {
+      midiSetMap(items[M.MAP_KEY]);
+      Midi.owner = items[M.OWNER_KEY];
+      Midi.learn = items[M.LEARN_KEY];
+      for (const k of Object.keys(midiKeys)) delete items[k];
+    }
     settings = items;
     // 旧バージョン (サイトの localStorage) のループ設定を引き継ぐ
     try {
@@ -820,14 +1133,21 @@
     document.documentElement.style.setProperty('--ypc-hover-opacity', settings.uiOpacity);
     ensureUI();
     if (syncAvailable()) syncConnect();
+    if (midiWanted()) { midiApply(); if (document.hasFocus()) setTimeout(midiClaim, 1500); }
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     for (const k of Object.keys(DEFAULTS)) if (changes[k]) settings[k] = changes[k].newValue;
+    if (M) {
+      if (changes[M.MAP_KEY]) midiSetMap(changes[M.MAP_KEY].newValue);
+      if (changes[M.OWNER_KEY]) Midi.owner = changes[M.OWNER_KEY].newValue ?? null;
+      if (changes[M.LEARN_KEY]) Midi.learn = changes[M.LEARN_KEY].newValue ?? null;
+      if (changes.midiEnable || changes.masterEnable) { midiApply(); if (settings.midiEnable) midiClaim(); }
+    }
 
     if (changes.uiOpacity) document.documentElement.style.setProperty('--ypc-hover-opacity', settings.uiOpacity);
-    if (changes.masterEnable || changes.enableNico) ensureUI();
+    if (changes.masterEnable || changes.enableNico || changes.enableBili) ensureUI();
     if (changes.uiPosition) updateUIPosition();
     if (changes.enableThirdRow || changes.quickLoopTime) {
       const row3 = $('.ypc-row-3');
@@ -841,7 +1161,7 @@
       if (v) v.loop = settings.autoLoop && !isAd();
       updateLoopBtnUI();
     }
-    if (changes.masterEnable || changes.enableSync || changes.syncJump || changes.syncMaxCorr || changes.syncPort) {
+    if (changes.masterEnable || changes.enableNico || changes.enableBili || changes.enableSync || changes.syncJump || changes.syncMaxCorr || changes.syncPort) {
       if (changes.syncPort) syncDisconnect();
       syncApplySettings();
       updateUIPosition();

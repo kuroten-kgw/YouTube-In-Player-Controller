@@ -111,10 +111,24 @@ class App:
         self.auto = tk.BooleanVar(value=self.cfg.get('autostart', False))
         ttk.Checkbutton(of, text='起動時に開始', variable=self.auto).pack(side='right', padx=10)
 
-        ttk.Label(f, text='ログ').grid(row=5, column=0, sticky='w')
+        cf = ttk.Frame(f)
+        cf.grid(row=5, column=0, columnspan=3, sticky='ew', pady=(0, 6))
+        self.cache_max = tk.StringVar(value=str(int(self.cfg.get('cache_max_mb', bridge.CACHE_MAX_MB))))
+        bridge.CACHE_MAX_MB = self.cache_limit()
+        ttk.Label(cf, text='解析キャッシュ上限:').pack(side='left')
+        sp = ttk.Spinbox(cf, from_=0, to=100000, increment=100, width=7, textvariable=self.cache_max)
+        sp.pack(side='left', padx=4)
+        ttk.Label(cf, text='MB (0 = 無制限)').pack(side='left')
+        self.cache_max.trace_add('write', lambda *_: self.on_cache_max())
+        ttk.Button(cf, text='今すぐ整理', command=self.prune_now).pack(side='right')
+        self.cache_use = tk.StringVar(value='')
+        ttk.Label(cf, textvariable=self.cache_use).pack(side='right', padx=8)
+        self.next_cache_check = 0.0
+
+        ttk.Label(f, text='ログ').grid(row=6, column=0, sticky='w')
         lf = ttk.Frame(f)
-        lf.grid(row=6, column=0, columnspan=3, sticky='nsew')
-        f.rowconfigure(6, weight=1)
+        lf.grid(row=7, column=0, columnspan=3, sticky='nsew')
+        f.rowconfigure(7, weight=1)
         self.log = tk.Text(lf, height=9, width=60, state='disabled', wrap='none', font=('Consolas', 9))
         sb = ttk.Scrollbar(lf, command=self.log.yview)
         self.log.configure(yscrollcommand=sb.set)
@@ -139,7 +153,8 @@ class App:
 
     def save(self):
         self.cfg.update(device=None if self.dev.get() == DEFAULT_DEV else self.dev.get(),
-                        source=self.src.get(), debug=self.debug.get(), autostart=self.auto.get())
+                        source=self.src.get(), debug=self.debug.get(), autostart=self.auto.get(),
+                        cache_max_mb=self.cache_limit())
         try:
             os.makedirs(tools.APPDIR, exist_ok=True)
             with open(SETTINGS, 'w', encoding='utf8') as f:
@@ -157,6 +172,7 @@ class App:
         a = bridge.make_parser().parse_args([])
         a.source = self.src.get()
         a.debug = self.debug.get()
+        a.prolink_relay = int(self.cfg.get('prolink_relay_port') or 0)   # settings.json のみ (画面には出さない)
         b = bridge.Bridge(a)
         try:
             name = self.dev.get()
@@ -205,6 +221,26 @@ class App:
             self.b.set_source(self.src.get())
         self.save()
 
+    def cache_limit(self):
+        try:
+            return max(0, int(float(self.cache_max.get())))
+        except ValueError:
+            return int(bridge.CACHE_MAX_MB)
+
+    def on_cache_max(self):
+        # 入力中 (例: 1000 と打つ途中の 1) に消さないよう、ここでは値の更新だけ。
+        # 実際の削除は「今すぐ整理」か、次に新しい MV を解析した時
+        bridge.CACHE_MAX_MB = self.cache_limit()
+        self.save()
+
+    def prune_now(self):
+        lim = self.cache_limit()
+        if lim and bridge.cache_size_mb() > lim and not messagebox.askokcancel(
+                'LipSync Bridge', f'解析キャッシュを {lim}MB 以下になるまで、長く使っていない MV から削除します。'):
+            return
+        threading.Thread(target=bridge.prune_cache, daemon=True).start()
+        self.next_cache_check = time.time() + 1.0
+
     def on_debug(self):
         if self.b:
             self.b.args.debug = self.debug.get()
@@ -230,6 +266,9 @@ class App:
     # ---------- 画面更新 (250ms ごと) ----------
     def tick(self):
         self.drain_log()
+        if time.time() >= self.next_cache_check:   # 使用量の表示は5秒ごと
+            self.next_cache_check = time.time() + 5.0
+            self.cache_use.set(f'使用中 {bridge.cache_size_mb():.0f}MB')
         b = self.b
         if b and not self.running():   # ポートが使用中などで止まった
             self.stop()
@@ -240,7 +279,7 @@ class App:
             self.st['ext'].set(f"接続中 ({s['tabs']}タブ, Sync {s['syncing']})" if s['tabs'] else '待機中 (拡張の接続待ち)')
             ref = s['ref'] or ''
             mv = {'loading': '解析中...', 'ready': '解析済み'}.get(ref, '取得失敗 (ログ参照)' if ref.startswith('error') else ref)
-            self.st['mv'].set(f"{s['vid']}  {mv}" if s['vid'] else '(YouTube で MV を開いてください)')
+            self.st['mv'].set(f"{s['vid']}  {mv}" if s['vid'] else '(YouTube などで MV を開いてください)')
             if s['state'] == 'track':
                 m = f"● LOCK  MV {s['pos']:.1f}s  x{s['rate']:.3f}"
             elif s['ref'] == 'ready':

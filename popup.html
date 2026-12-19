@@ -28,11 +28,25 @@
     kbd { display: inline-block; border: 1px solid #bbb; border-bottom-width: 2px; border-radius: 3px; padding: 0 4px; font-size: 11px; background: #fafafa; margin-right: 2px; }
 
     .hint { font-size: 11px; color: #666; margin-top: 4px; line-height: 1.4; }
+    #midi-settings select { font-size: 13px; padding: 2px; }
+    .midi-status { font-size: 11px; line-height: 1.4; padding: 6px 8px; border-radius: 4px; background: #f5f5f5; margin-bottom: 10px; }
+    .midi-status.err { color: #d32f2f; background: #ffebee; }
+    details.midi-map summary { font-weight: bold; font-size: 14px; cursor: pointer; margin-bottom: 6px; }
+    .midi-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .midi-table th { text-align: left; font-size: 11px; color: #888; padding: 8px 2px 2px; border-bottom: 1px solid #eee; }
+    .midi-table td { padding: 2px; vertical-align: middle; }
+    .midi-table td.as { color: #1976d2; font-size: 11px; white-space: nowrap; }
+    .midi-table td.as.none { color: #bbb; }
+    .midi-table td.as.wait { color: #f00; font-weight: bold; }
+    button.mbtn { width: auto; padding: 2px 6px; font-size: 11px; background: #757575; border-radius: 3px; }
+    button.mbtn:hover { background: #424242; }
+    button.mbtn.learn { background: #f00; }
+    .kind { color: #999; font-size: 10px; }
     #update-status { font-size: 12px; margin-top: 8px; text-align: center; color: #333; line-height: 1.5; }
   </style>
 </head>
 <body>
-  <h3>設定 (v1.5)</h3>
+  <h3>設定 (v1.6)</h3>
 
   <a href="https://www.youtube.com/" target="_blank" class="btn-yt">📺 YouTubeを開く</a>
 
@@ -72,7 +86,10 @@
     <label>
       <input type="checkbox" id="nico-enable"> ニコニコ動画でもUIを表示
     </label>
-    <div class="note">※ニコニコ動画ではシーク時の同期バグ等の仕様があるため、初期設定は「OFF」です。</div>
+    <label style="margin-top: 6px;">
+      <input type="checkbox" id="bili-enable"> BiliBili でもUIを表示
+    </label>
+    <div class="note">※どちらも LipSync が使えます。初期設定は「OFF」です。</div>
   </div>
 
   <div class="setting-group">
@@ -93,6 +110,35 @@
       <input type="range" id="sync-corr-slider" min="2" max="20" step="1" value="8">
       <div class="hint">大きいほど早く追いつきますが、映像の速さの変化が目立ちます。</div>
     </div>
+  </div>
+
+  <hr style="border: none; border-top: 1px dashed #ccc; margin-bottom: 15px;">
+
+  <div class="setting-group">
+    <label>
+      <input type="checkbox" id="midi-enable"> 🎹 MIDIコントローラーを使う
+    </label>
+    <div class="hint">初回は動画サイトごとに「MIDI デバイスへのアクセス」の確認が出るので「許可」してください。OFFの時は一切動作しません。</div>
+  </div>
+
+  <div id="midi-settings">
+    <div class="midi-status" id="midi-status">動画ページを開くと接続状態が表示されます</div>
+    <div class="setting-group">
+      <label for="midi-range">速度フェーダーの幅:
+        <select id="midi-range">
+          <option value="0.08">±8%</option>
+          <option value="0.16">±16%</option>
+          <option value="0.5">±50%</option>
+        </select>
+      </label>
+      <label style="font-weight: normal; font-size: 13px;"><input type="checkbox" id="midi-invert"> 速度フェーダーの向きを逆にする</label>
+    </div>
+    <details class="midi-map setting-group" id="midi-map">
+      <summary>MIDI 割り当て</summary>
+      <div class="hint" style="margin-bottom: 4px;">「割当」を押してから、コントローラーのボタン/フェーダー/つまみを操作すると覚えます (動画ページを開いた状態で)。</div>
+      <table class="midi-table" id="midi-table"></table>
+      <button class="mbtn" id="midi-clear-all" style="margin-top: 8px;">すべての割り当てを解除</button>
+    </details>
   </div>
 
   <hr style="border: none; border-top: 1px dashed #ccc; margin-bottom: 15px;">
@@ -122,6 +168,7 @@
   <button class="btn-update" id="update-btn">🔄 最新アップデートを確認</button>
   <div id="update-status"></div>
 
+  <script src="midi-actions.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

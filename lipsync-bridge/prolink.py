@@ -123,7 +123,7 @@ def keepalive(dev, ip, mac, name=b'yt-lipsync'):
 
 
 class ProLink:
-    def __init__(self, device_number=7, iface_ip=None, bcast=None, log=print):
+    def __init__(self, device_number=7, iface_ip=None, bcast=None, log=print, relay_port=0):
         self.decks: dict[int, Deck] = {}
         self.lock = threading.Lock()
         self.dev = device_number
@@ -134,8 +134,24 @@ class ProLink:
         self.error = None
         self.running = False
         self.socks = []
+        # relay_port > 0: 自分では DJ Link に参加せず、他のソフトが 127.0.0.1:relay_port に転送してくる
+        # パケットを受け取る (同じ PC の別ソフトとポート 50000〜50002 を取り合わないため)
+        self.relay = relay_port
 
     def start(self):
+        if self.relay:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.bind(('127.0.0.1', self.relay))
+            except OSError as e:
+                self.error = f'転送受信ポート {self.relay} を開けません ({e})'
+                self.log('[prolink] ' + self.error)
+                s.close()
+                return False
+            self.socks, self.running, self.ok = [s], True, True
+            threading.Thread(target=self._rx, args=(s,), daemon=True).start()
+            self.log(f'[prolink] 他のソフトからの転送を受信します (127.0.0.1:{self.relay})')
+            return True
         socks = []
         for port in (50000, 50001, 50002):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -183,7 +199,7 @@ class ProLink:
                 continue
             kind = b[0x0a]
             with self.lock:
-                if kind == 0x06 and self.ip is None and len(b) >= 0x25 and b[0x24] != self.dev:
+                if kind == 0x06 and not self.relay and self.ip is None and len(b) >= 0x25 and b[0x24] != self.dev:
                     self._pick_iface(addr[0])
                 elif kind == 0x0a and (st := parse_status(b)):
                     self._deck(st['dev']).on_status(now, st['playing'], st['master'], st['on_air'],
