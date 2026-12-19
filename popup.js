@@ -18,6 +18,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const syncJumpVal = document.getElementById('sync-jump-val');
   const syncCorrSlider = document.getElementById('sync-corr-slider');
   const syncCorrVal = document.getElementById('sync-corr-val');
+  const syncOfsSlider = document.getElementById('sync-ofs-slider');
+  const syncOfsVal = document.getElementById('sync-ofs-val');
+  const fmtOfs = (x) => (x >= 0 ? '+' : '') + x.toFixed(2);
   const showSyncParts = () => {
     const on = syncEnableCb.checked;
     document.getElementById('sync-settings').style.display = on ? 'block' : 'none';
@@ -38,7 +41,8 @@ document.addEventListener('DOMContentLoaded', () => {
       enableBili: biliEnableCb.checked,
       enableSync: syncEnableCb.checked,
       syncJump: parseFloat(syncJumpSlider.value),
-      syncMaxCorr: parseInt(syncCorrSlider.value, 10) / 100
+      syncMaxCorr: parseInt(syncCorrSlider.value, 10) / 100,
+      syncOffsetDefault: parseFloat(syncOfsSlider.value)
     });
   };
 
@@ -52,7 +56,8 @@ document.addEventListener('DOMContentLoaded', () => {
     enableBili: false,
     enableSync: false,
     syncJump: 0.6,
-    syncMaxCorr: 0.08
+    syncMaxCorr: 0.08,
+    syncOffsetDefault: 0
   }, (items) => {
     masterEnableCb.checked = items.masterEnable;
     posSlider.value = items.uiPosition;
@@ -72,6 +77,8 @@ document.addEventListener('DOMContentLoaded', () => {
     syncJumpVal.textContent = items.syncJump.toFixed(1);
     syncCorrSlider.value = Math.round(items.syncMaxCorr * 100);
     syncCorrVal.textContent = Math.round(items.syncMaxCorr * 100);
+    syncOfsSlider.value = items.syncOffsetDefault;
+    syncOfsVal.textContent = fmtOfs(items.syncOffsetDefault);
     showSyncParts();
   });
 
@@ -83,6 +90,7 @@ document.addEventListener('DOMContentLoaded', () => {
   syncJumpSlider.addEventListener('input', () => { syncJumpVal.textContent = parseFloat(syncJumpSlider.value).toFixed(1); saveSettingsInstantly(); });
   syncCorrSlider.addEventListener('input', () => { syncCorrVal.textContent = syncCorrSlider.value; saveSettingsInstantly(); });
   
+  syncOfsSlider.addEventListener('input', () => { syncOfsVal.textContent = fmtOfs(parseFloat(syncOfsSlider.value)); saveSettingsInstantly(); });
   posSlider.addEventListener('input', () => { posVal.textContent = posSlider.value; saveSettingsInstantly(); });
   opacitySlider.addEventListener('input', () => { opacityVal.textContent = opacitySlider.value; saveSettingsInstantly(); });
   quickLoopSlider.addEventListener('input', () => { quickLoopVal.textContent = quickLoopSlider.value; saveSettingsInstantly(); });
@@ -101,6 +109,7 @@ document.addEventListener('DOMContentLoaded', () => {
   enableWheelOnSlider(quickLoopSlider, 1);
   enableWheelOnSlider(syncJumpSlider, 0.1);
   enableWheelOnSlider(syncCorrSlider, 1);
+  enableWheelOnSlider(syncOfsSlider, 0.01);
 
   closeBtn.addEventListener('click', () => window.close());
 

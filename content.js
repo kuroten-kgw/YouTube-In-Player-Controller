@@ -8,7 +8,7 @@
   const DEFAULTS = {
     masterEnable: true, uiPosition: 15, uiOpacity: 1.0,
     enableThirdRow: true, quickLoopTime: 10, enableNico: false, enableBili: false, autoLoop: false,
-    enableSync: false, syncJump: 0.6, syncMaxCorr: 0.08, syncPort: 8765,
+    enableSync: false, syncJump: 0.6, syncMaxCorr: 0.08, syncOffsetDefault: 0, syncPort: 8765,
     midiEnable: false, midiSpeedRange: 0.08, midiSpeedInvert: false
   };
   let settings = { ...DEFAULTS };
@@ -365,7 +365,8 @@
     : /^(nc|bl):/.test(currentVideoKey) ? currentVideoKey : null);
   const syncSrc = () => Sync.src || 'audio';
   const syncOfsKey = () => syncSrc() + ':' + currentVideoKey;
-  const syncGetOffset = () => Sync.offsets[syncOfsKey()] || 0;
+  // 動画ごとの補正値。まだ調整していない動画は、設定の初期値を使う
+  const syncGetOffset = () => Sync.offsets[syncOfsKey()] ?? (settings.syncOffsetDefault || 0);
   const syncSend = (o) => { if (Sync.ws && Sync.ws.readyState === 1) Sync.ws.send(JSON.stringify(o)); };
 
   // いまの動画を bridge に知らせる。push: 音声をこのページから渡せる (ニコニコ / BiliBili)
@@ -401,6 +402,11 @@
     Sync.offsets[key] = Math.round(v * 1000) / 1000;   // 最新を末尾へ
     const keys = Object.keys(Sync.offsets);
     while (keys.length > CUE_STORE_MAX) delete Sync.offsets[keys.shift()];
+    storageSet({ [SYNC_OFS_KEY]: Sync.offsets });
+    updateSyncUI(true);
+  }
+  function syncResetOffset() {   // この動画の調整を消して初期値に戻す
+    delete Sync.offsets[syncOfsKey()];
     storageSet({ [SYNC_OFS_KEY]: Sync.offsets });
     updateSyncUI(true);
   }
@@ -716,7 +722,7 @@
           <button class="ypc-btn" id="ypc-sync-ofs-down">-</button>
           <span id="ypc-sync-ofs">+0.00s</span>
           <button class="ypc-btn" id="ypc-sync-ofs-up">+</button>
-          <button class="ypc-btn" id="ypc-sync-tap" title="Alt+C: 動画を合わせたいフレームで止めておき、DJ側がそこに来た瞬間に押す&#10;右クリック: 補正値を0に戻す">Tap</button>
+          <button class="ypc-btn" id="ypc-sync-tap" title="Alt+C: 動画を合わせたいフレームで止めておき、DJ側がそこに来た瞬間に押す&#10;右クリック: 補正値を初期値に戻す">Tap</button>
         </div>
         <span id="ypc-sync-status">bridge 未接続</span>
       </div>` : '';
@@ -827,7 +833,7 @@
       on('#ypc-sync-ofs-down', () => syncAddOffset(-0.02));
       on('#ypc-sync-ofs-up', () => syncAddOffset(0.02));
       on('#ypc-sync-tap', syncTap);
-      container.querySelector('#ypc-sync-tap').addEventListener('contextmenu', (e) => { e.preventDefault(); syncSetOffset(0); });
+      container.querySelector('#ypc-sync-tap').addEventListener('contextmenu', (e) => { e.preventDefault(); syncResetOffset(); });
       // 状態表示: 4回/秒、コントローラーが見えている時だけ
       ui.syncStatusTimer = setInterval(() => { if (Sync.on || Sync.connected) updateSyncUI(false); }, 250);
     }
@@ -1149,6 +1155,7 @@
     if (changes.uiOpacity) document.documentElement.style.setProperty('--ypc-hover-opacity', settings.uiOpacity);
     if (changes.masterEnable || changes.enableNico || changes.enableBili) ensureUI();
     if (changes.uiPosition) updateUIPosition();
+    if (changes.syncOffsetDefault) updateSyncUI(true);
     if (changes.enableThirdRow || changes.quickLoopTime) {
       const row3 = $('.ypc-row-3');
       if (row3) row3.style.display = settings.enableThirdRow ? 'flex' : 'none';
