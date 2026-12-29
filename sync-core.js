@@ -67,6 +67,13 @@
         this.lastErr = video.currentTime - target;
         return { state: 'paused', err: this.lastErr, target };
       }
+      // DJ の曲の方がイントロが長い等で、MV がまだ始まっていない: 先頭で止めて待つ
+      if (target < 0) {
+        if (!video.paused) video.pause();
+        if (!video.seeking && video.currentTime > 0.04) this.seek(video, 0);
+        this.learnAt = 0;
+        return { state: 'start', target };
+      }
       // DJ の曲の方が長い: MV を終端の手前で止めて待つ。DJ 側が戻れば、また追従する
       if (target >= end || (video.currentTime >= end && target > end - o.jump)) {
         if (!video.paused) video.pause();

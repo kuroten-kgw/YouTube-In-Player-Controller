@@ -51,12 +51,15 @@
   // n 個の断片を par 本ずつ並行して取り、届いた分から順番どおりに onPart へ渡す
   async function inOrder(n, par, load, onPart, stop) {
     const ready = new Map();
-    let next = 0, sent = 0;
+    let next = 0, sent = 0, failed = false;
     const worker = async () => {
       while (next < n) {
         stop();
         const i = next++;
-        ready.set(i, await load(i));
+        let data;
+        try { data = await load(i); } catch (e) { failed = true; next = n; throw e; }   // 1つでも駄目なら残りも取らない
+        if (failed) return;
+        ready.set(i, data);
         while (ready.has(sent)) { stop(); onPart(ready.get(sent)); ready.delete(sent); sent++; }
       }
     };

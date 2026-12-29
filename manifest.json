@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YouTube In-Player Controller",
-  "version": "1.6",
+  "version": "1.6.1",
   "description": "YouTube・ニコニコ動画・BiliBiliの再生画面内に、専用コントローラーを追加します。MIDIコントローラー対応。DJの出音 / Pro DJ Link にMVを自動追従させるリップシンク機能付き。",
   "permissions": [
     "storage"

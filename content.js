@@ -19,6 +19,8 @@
   const isBili = location.hostname.includes('bilibili.com');
   // YouTube 以外のサイトは、設定で ON にした時だけ動かす
   const siteEnabled = () => isYouTube || (isNiconico && settings.enableNico) || (isBili && settings.enableBili);
+  // OFF の時は、開いたままの動画にも一切触らない
+  const active = () => settingsLoaded && settings.masterEnable && siteEnabled();
 
   const CUE_STORE_KEY = 'ypcCues';   // 動画ごとのホットキュー保存先
   const CUE_STORE_MAX = 300;         // 保存する動画数の上限 (古いものから削除)
@@ -34,7 +36,7 @@
   let ui = null;                       // { container, player, resizeObs }
   const boundVideos = new WeakSet();   // イベント登録済みの <video>
   let adObserver = null, adObservedPlayer = null, lastAdState = false;
-  let rvfcActive = false;
+  let watchVideo = null, watchId = 0;   // フレーム監視中の <video>
 
   // ±0.1s のスムーズシーク (速度を一瞬変えてずらす)
   let originalSpeed = null, smoothDir = 0, smoothVideo = null, smoothTimer = null, smoothEndTime = 0;
@@ -166,7 +168,7 @@
   // ==========================================================
   function applyLoopState() {
     const v = getVideo();
-    if (!v || !settings.autoLoop) return;  // OFF の時は YouTube 標準のループ設定を邪魔しない
+    if (!v || !settings.autoLoop || !active()) return;  // OFF の時は YouTube 標準のループ設定を邪魔しない
     const want = !isAd();
     if (v.loop !== want) v.loop = want;
   }
@@ -175,7 +177,7 @@
   // 「次の動画へ」の処理より先に ended を握りつぶして先頭へ戻す。
   // (イベント駆動なので、タブが裏にあっても確実に動く)
   window.addEventListener('ended', (e) => {
-    if (!settingsLoaded || !settings.masterEnable || !settings.autoLoop) return;
+    if (!settings.autoLoop || !active()) return;
     const v = getVideo();
     if (e.target !== v || isAd()) return;
     e.stopImmediatePropagation();
@@ -203,9 +205,9 @@
     if (loopA === null || loopB === null || video.seeking || isAd()) return;
     if (t >= loopB) seekTo(video, loopA);
   }
-  const hasAB = () => loopA !== null && loopB !== null;
+  const hasAB = () => loopA !== null && loopB !== null && active();
   // ニコニコは <video> の loop が効かないので、終端の直前で先頭へ戻す (同期中は sync-core.js が終端の手前で止める)
-  const nicoLoop = () => isNiconico && settings.autoLoop && settingsLoaded && siteEnabled() && settings.masterEnable && !Sync.on;
+  const nicoLoop = () => isNiconico && settings.autoLoop && active() && !Sync.on;
   function checkNicoLoop(v, t) {
     if (nicoLoop() && !v.paused && !v.seeking && v.duration > 1 && t >= v.duration - END_MARGIN && !isAd()) seekTo(v, 0);
   }
@@ -213,10 +215,13 @@
   // フレーム単位で B を監視 (timeupdate は 0.25 秒間隔なので精度が悪い)
   function startFrameWatch() {
     const v = getVideo();
-    if (!v || rvfcActive || !v.requestVideoFrameCallback) return;
-    rvfcActive = true;
+    if (!v || watchVideo === v || !v.requestVideoFrameCallback) return;
+    // 前の <video> の監視は、止まったまま呼ばれなくなることがある (ショートへの移動など) → 番号で無効にして始め直す
+    watchVideo = v;
+    const id = ++watchId;
     const cb = (now, meta) => {
-      if (!(hasAB() || nicoLoop()) || getVideo() !== v) { rvfcActive = false; return; }
+      if (id !== watchId) return;
+      if (!(hasAB() || nicoLoop()) || getVideo() !== v) { watchVideo = null; return; }
       checkAB(v, meta.mediaTime);
       checkNicoLoop(v, meta.mediaTime);
       v.requestVideoFrameCallback(cb);
@@ -398,17 +403,35 @@
   function syncSetOffset(v) {
     const key = syncOfsKey();
     if (!currentVideoKey) return;
-    delete Sync.offsets[key];
-    Sync.offsets[key] = Math.round(v * 1000) / 1000;   // 最新を末尾へ
-    const keys = Object.keys(Sync.offsets);
-    while (keys.length > CUE_STORE_MAX) delete Sync.offsets[keys.shift()];
-    storageSet({ [SYNC_OFS_KEY]: Sync.offsets });
-    updateSyncUI(true);
+    syncStoreOffset(key, Math.round(v * 1000) / 1000);
   }
   function syncResetOffset() {   // この動画の調整を消して初期値に戻す
-    delete Sync.offsets[syncOfsKey()];
-    storageSet({ [SYNC_OFS_KEY]: Sync.offsets });
+    syncStoreOffset(syncOfsKey(), null);
+  }
+  // 保存は「保存済みの内容を読み直して、変えた分だけ書く」。別のタブで調整した値を消さないため
+  let ofsDirty = {}, ofsWriting = null;   // まだ書いていない変更 / 書き込み中の変更
+  function applyOffsets(all, changes) {
+    for (const [k, v] of Object.entries(changes || {})) { delete all[k]; if (v !== null) all[k] = v; }   // 最新を末尾へ
+    return all;
+  }
+  function syncStoreOffset(key, v) {
+    delete ofsDirty[key];
+    ofsDirty[key] = v;
+    applyOffsets(Sync.offsets, { [key]: v });
+    syncSaveOffsets();
     updateSyncUI(true);
+  }
+  function syncSaveOffsets() {   // つまみを回し続けている間は、前の書き込みが終わってからまとめて書く
+    if (ofsWriting || !Object.keys(ofsDirty).length || !alive()) return;
+    ofsWriting = ofsDirty; ofsDirty = {};
+    const done = () => { ofsWriting = null; syncSaveOffsets(); };
+    try {
+      chrome.storage.local.get({ [SYNC_OFS_KEY]: {} }, (r) => {
+        const all = applyOffsets(r[SYNC_OFS_KEY], ofsWriting), keys = Object.keys(all);
+        while (keys.length > CUE_STORE_MAX) delete all[keys.shift()];
+        try { chrome.storage.local.set({ [SYNC_OFS_KEY]: all }, done); } catch { ofsWriting = null; }
+      });
+    } catch { ofsWriting = null; }
   }
   const syncAddOffset = (d) => syncSetOffset(syncGetOffset() + d);
 
@@ -434,7 +457,14 @@
       let m; try { m = JSON.parse(e.data); } catch { return; }
       if (m.type === 'need-audio') syncPushAudio(m.id);
       else if (m.type === 'state') { Sync.src = m.src; updateSyncUI(true); }
-      else if (m.type === 'clock' && Sync.on) { Sync.clock = m; Sync.src = m.src; Sync.ctl.onClock(m, syncNow()); }
+      else if (m.type === 'clock' && Sync.on) {
+        // 別のタブの動画の位置が届いた時は、こちらの動画には使わない
+        const info = m.info || '';
+        m.other = info.startsWith('ref:') && !info.startsWith('ref:no video') && !info.startsWith(`ref:${syncVideoId()}:`);
+        if (m.other) m.hold = true;
+        Sync.clock = m; Sync.src = m.src;
+        if (!m.other) Sync.ctl.onClock(m, syncNow());
+      }
     };
   }
   function syncScheduleRetry() {
@@ -510,7 +540,7 @@
   function syncTap() {
     if (!Sync.on) setSyncOn(true);
     const v = getVideo(), mp = Sync.ctl && Sync.ctl.masterAt(syncNow());
-    if (v && mp != null) syncSetOffset(v.currentTime - mp);
+    if (v && mp != null && !Sync.clock?.other) syncSetOffset(v.currentTime - mp);
   }
 
   function syncApplySettings() {
@@ -534,9 +564,9 @@
     if (isNiconico) v.addEventListener('seeking', () => { if (Math.abs(v.currentTime - nicoSeekTo) < 0.05) nicoSeekAt = -1e9; });
     v.addEventListener('timeupdate', () => {
       if (v !== cachedVideo) return;
-      if (hasAB()) checkAB(v, v.currentTime);  // 裏タブなど rVFC が止まる時の保険
+      if (hasAB()) { checkAB(v, v.currentTime); startFrameWatch(); }  // 裏タブなど rVFC が止まる時の保険
       if (nicoLoop()) { checkNicoLoop(v, v.currentTime); startFrameWatch(); }
-      if (settings.autoLoop && !v.loop && !isAd()) v.loop = true;     // YouTube に外されたら戻す
+      if (settings.autoLoop && !v.loop && active() && !isAd()) v.loop = true;     // YouTube に外されたら戻す
     });
     v.addEventListener('ratechange', () => {
       // ニコニコのプレイヤーは再生速度を約0.25秒ごとに自分の設定へ戻す → 同期中は直後に入れ直す
@@ -613,6 +643,7 @@
     if (!Sync.connected) s = 'bridge 未接続';
     else if (!Sync.on) s = Sync.note || '待機中';
     else if (!c) s = '受信待ち';
+    else if (c.other) s = '別のタブの動画に追従中';
     // ProLink + Tap で手動合わせ中(L.err あり)なら、音声が無くても追従状態の方を出す
     else if (/ref:[^ ]*:error/.test(c.info || '') && L.err == null) {
       s = /login required|log ?in|premium|members?.only|payment|purchase/i.test(c.info)
@@ -621,6 +652,7 @@
     else if (L.state === 'hold') s = c.src === 'prolink' && c.mapped === false ? '音声で対応付け中' : (/ref:[^ ]*:loading/.test(c.info || '') ? 'MV音声を解析中' : '音声を照合中');
     else if (L.state === 'ad') s = '広告中';
     else if (L.state === 'end') s = 'MVの終わりで待機中';
+    else if (L.state === 'start') s = 'MVの始まりで待機中';
     else s = `${L.state === 'lock' ? '● LOCK' : L.state === 'jump' ? '↷ JUMP' : L.state === 'paused' ? '❚❚' : '◐ 追従'} ${L.err != null ? Math.round(L.err * 1000) + 'ms' : ''} x${(c.rate || 0).toFixed(3)}${c.deck ? ' D' + c.deck : ''}`;
     setText(ui.syncStatus, s);
   }
@@ -698,6 +730,8 @@
     container.id = 'ypc-container';
     ['click', 'mousedown', 'dblclick', 'touchstart', 'contextmenu', 'wheel'].forEach(t =>
       container.addEventListener(t, (e) => e.stopPropagation()));
+    // 押したボタンに選択が残ると、次のスペースキーでもう一度押されてしまう → 外す (Tab+Enter での操作は detail=0 なので残す)
+    container.addEventListener('click', (e) => { if (e.detail) e.target.closest('button')?.blur(); });
 
     // ニコニコは再生速度をプレイヤーに戻されるので、速度の操作は出さない
     const speedUI = isYouTube || isBili ? `
@@ -821,6 +855,9 @@
     if (speedUI) {
       const slider = ui.speedSlider, current = currentSpeed;
       slider.addEventListener('input', (e) => setSpeed(parseFloat(e.target.value)));
+      let dragged = false;   // マウスで動かし終えたら選択を外す (サイトのショートカットも効くように)
+      slider.addEventListener('pointerdown', () => { dragged = true; });
+      slider.addEventListener('change', () => { if (dragged) slider.blur(); dragged = false; });
       on('#ypc-speed-reset', () => setSpeed(1.0));
       on('#ypc-speed-down', () => setSpeed(current() - 0.01));
       on('#ypc-speed-up', () => setSpeed(current() + 0.01));
@@ -897,8 +934,10 @@
   document.addEventListener('keydown', (e) => {
     if (!settingsLoaded || !settings.masterEnable || !ui) return;
     if (e.ctrlKey || e.metaKey) return;
-    const t = e.target;
-    if (t && (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return;
+    // 文字の入力中は何もしない。BiliBili のコメント欄は部品の内側 (Shadow DOM) にあるので、本当の入力先を見る
+    const t = e.composedPath()[0] || e.target;
+    if (t && (['TEXTAREA', 'SELECT'].includes(t.tagName) || t.isContentEditable
+      || (t.tagName === 'INPUT' && !/^(range|button|checkbox|radio)$/.test(t.type)))) return;
 
     if (e.altKey) {
       if (syncAvailable() && !e.repeat && handleSyncKey(e)) { e.preventDefault(); e.stopPropagation(); }
@@ -1144,7 +1183,17 @@
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    const wasActive = active();
     for (const k of Object.keys(DEFAULTS)) if (changes[k]) settings[k] = changes[k].newValue;
+    if (wasActive !== active() && settings.autoLoop) {   // ON/OFF を切り替えた: 掛けていたループも合わせる
+      const v = getVideo();
+      if (v) v.loop = active() && !isAd();
+    }
+    if (wasActive && !active()) finishSmoothSeek();
+    if (changes[SYNC_OFS_KEY]) {   // 別のタブで調整した値を取り込む (まだ保存中の自分の変更は残す)
+      Sync.offsets = applyOffsets(applyOffsets({ ...changes[SYNC_OFS_KEY].newValue }, ofsWriting), ofsDirty);
+      updateSyncUI(true);
+    }
     if (M) {
       if (changes[M.MAP_KEY]) midiSetMap(changes[M.MAP_KEY].newValue);
       if (changes[M.OWNER_KEY]) Midi.owner = changes[M.OWNER_KEY].newValue ?? null;
@@ -1163,7 +1212,7 @@
       if (q) q.textContent = `+${settings.quickLoopTime}s`;
       updateUIPosition();
     }
-    if (changes.autoLoop) {
+    if (changes.autoLoop && active()) {
       const v = getVideo();
       if (v) v.loop = settings.autoLoop && !isAd();
       updateLoopBtnUI();

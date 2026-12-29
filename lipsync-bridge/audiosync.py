@@ -17,6 +17,8 @@ from features import FPS, NB, znorm
 C0 = 0.032   # フレーム k の中心時刻 = k/FPS + C0 (features.extract の規約)
 DT = 4       # 全体探索の時間間引き (100fps -> 25fps)
 CF = FPS // DT
+SILENT = 1e-4     # これ以下の音量は無音とみなす (-80dB)
+BREAK_SEC = 2.0  # これより長い無音は「DJが止めた」、短ければ「曲の中の空白」とまず仮定する
 SCORE_MIN, MARGIN_MIN, MARGIN_STRONG = 0.12, 0.04, 0.12   # 全体探索の採用基準
 
 
@@ -78,6 +80,9 @@ class AudioMatcher:
         self.live = np.zeros((0, NB), np.float32)
         self.live_t = 0.0        # live 末尾フレームに対応する時刻(perf_counter)
         self.rms = 0.0
+        self.sound_t = 0.0       # 最後に音が鳴っていた時刻
+        self.silent = False      # 無音が続いている (DJが止めた or 曲の中の空白)
+        self.stop_pos = 0.0      # 音が止んだ瞬間の MV 位置
         self.reset()
 
     def reset(self):
@@ -94,6 +99,7 @@ class AudioMatcher:
         self.cur_score = 0.0
         self.lost_at = None
         self.tail_lock = 0.0
+        self.alt = None           # 無音明けの、もう一つの可能性 (位置, 時刻)
         self.fresh = False        # ロック直後 (最初の track で基準スコアを決める)
         self.search_fails = 0     # 探索が空振りした回数 (多いほど探索間隔を空ける)
 
@@ -108,6 +114,7 @@ class AudioMatcher:
             if self.state != 'track':
                 return
             self.pos, self.rate, self.t = pos, rate, t
+            self.stop_pos, self.alt = pos, None
             self.misses, self.cand = 0, None
 
     # ---- 入力 ----
@@ -117,25 +124,45 @@ class AudioMatcher:
             self.live = np.vstack([self.live, flux])[-self.maxL:]
             self.live_t = t_end
             self.rms = 0.9 * self.rms + 0.1 * rms
+            if rms > SILENT:
+                if self.silent:
+                    self._resume(flux, t_end)
+                self.sound_t = t_end
+            elif not self.silent and self.rms <= SILENT:
+                self.silent = True
+                self.stop_pos = self.pos + self.rate * (self.sound_t - self.t)
+
+    def _resume(self, flux, t):
+        """無音が明けた。DJ が止めていたなら「止めた位置」から、曲の中の空白なら「進んだ位置」から続く。
+        長さで仮に決め、もう片方も覚えておいて、音が届いてから _track で確かめる (lock 中に呼ぶ)"""
+        self.silent = False
+        self.live = self.live[len(self.live) - len(flux):]   # 無音の部分は照合に使わない
+        if self.state != 'track':
+            return
+        going = (self.pos + self.rate * (t - self.t), t)
+        stopped = (self.stop_pos, t)
+        (self.pos, self.t), self.alt = (stopped, going) if t - self.sound_t >= BREAK_SEC else (going, stopped)
+        self.misses, self.cand = 0, None
 
     # ---- 出力 ----
     def clock(self, now: float):
         with self.lock:
-            playing = bool(self.state == 'track' and self.rms > 1e-4)
-            pos = self.pos + (self.rate * (now - self.t) if playing else 0.0)
+            playing = self.state == 'track' and not self.silent
+            pos = self.pos + self.rate * (now - self.t) if playing else self.stop_pos if self.state == 'track' else self.pos
             # numpy の型が混ざると JSON にできないので Python の型にそろえる
             return float(pos), float(self.rate), playing, float(self.conf), self.state
 
     # ---- 照合本体(ワーカースレッドから定期的に呼ぶ) ----
     def step(self):
         with self.lock:
-            ref, live, t_end = self.ref, self.live.copy(), self.live_t
-        if ref is None or len(live) < 3 * FPS:
+            ref, live, t_end, silent = self.ref, self.live.copy(), self.live_t, self.silent
+        if ref is None or silent or self.rms < SILENT:   # 無音: 止めておく
             return
-        if self.rms < 1e-4:          # 無音: 止めておく
-            return
-        if self.state == 'track':
+        if self.state == 'track' and len(live) >= 1.5 * FPS:
             self._track(ref, live, t_end)
+        # 無音明けは、別の場所から再開したことに早く気づけるよう 2秒分から探す (採用には複数回の一致が必要)
+        if len(live) < (2 if self.state == 'track' else 3) * FPS:
+            return
         now = self.now()
         if self.state != 'track' or self.misses >= 2:
             # 合わない(別の曲が流れている等)間は探索間隔を 0.5秒 → 最大1秒 まで空けて CPU を節約
@@ -215,10 +242,8 @@ class AudioMatcher:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _track(self, ref, live, t_end):
-        L = 4 * FPS
-        x = live[-L:]
-        pred = self.pos + self.rate * (t_end - self.t)
+    def _match(self, ref, x, pred):
+        """予測位置の近傍だけを細かく照合する → (スコア, 位置, 速度, 直近1秒の一致度)"""
         best = (-1e9, 0.0, self.rate, 0.0)
         for dr in (-0.01, -0.005, 0.0, 0.005, 0.01):
             r = self.rate + dr
@@ -238,9 +263,24 @@ class AudioMatcher:
                 den = a - 2 * b + d
                 frac = 0.5 * (a - d) / den if den < 0 else 0.0
             if c[i] > best[0]:
-                T = FPS  # 直近1秒だけの一致度(飛んだ直後を素早く検出するため)
+                T = min(FPS, Lr)  # 直近1秒だけの一致度(飛んだ直後を素早く検出するため)
                 tail = float((ref.f[lo + i + Lr - T: lo + i + Lr] * xr[-T:]).sum()) / (T * NB)
                 best = (float(c[i]), (lo + i + frac + Lr - 1) / FPS + C0, r, tail)
+        return best
+
+    def _track(self, ref, live, t_end):
+        x = live[-4 * FPS:]
+        pred = self.pos + self.rate * (t_end - self.t)
+        best = self._match(ref, x, pred)
+        resumed = self.alt is not None
+        if resumed:                     # 無音明け: もう一つの可能性の方が合っていれば、そちらに移る
+            p2 = self.alt[0] + self.rate * (t_end - self.alt[1])
+            other = self._match(ref, x, p2)
+            with self.lock:
+                if other[0] > best[0]:
+                    best, pred = other, p2
+                    (self.pos, self.t) = self.alt
+                self.alt = None
         score, meas, r, tail = best
         self.cur_score = score
         if self.fresh:
@@ -262,8 +302,11 @@ class AudioMatcher:
             if abs(e) > 0.5:
                 self.misses += 1
                 return
-            self.pos = pred + 0.5 * e
-            self.rate = float(np.clip(self.rate + 0.08 * e / dt + 0.1 * (r - self.rate), 0.5, 2.0))
+            if resumed:                 # 無音明けのずれは位置の誤差。テンポが変わったとはみなさない
+                self.pos = meas
+            else:
+                self.pos = pred + 0.5 * e
+                self.rate = float(np.clip(self.rate + 0.08 * e / dt + 0.1 * (r - self.rate), 0.5, 2.0))
             self.t = t_end
             self.misses = 0
             self.lock_score = 0.95 * self.lock_score + 0.05 * score

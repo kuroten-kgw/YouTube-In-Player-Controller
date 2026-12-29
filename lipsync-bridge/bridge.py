@@ -25,7 +25,7 @@ import time
 import numpy as np
 
 from audiosync import AudioMatcher, Reference
-from features import FEAT_VERSION, FeatureExtractor, extract
+from features import FEAT_VERSION, NB, FeatureExtractor, extract
 import tools
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,7 +113,13 @@ class RefLoader:
                 os.utime(npy)   # 最終使用日時 (上限を超えた時、古い順に消すため)
             except OSError:
                 pass
-            return np.load(npy)
+            try:
+                feats = np.load(npy)
+                if feats.ndim == 2 and feats.shape[1] == NB:
+                    return feats
+            except (OSError, ValueError, EOFError):
+                pass
+            log(f'[ref] {vid} の解析データが壊れているため、作り直します')
         t0 = time.time()
         log(f'[ref] {vid} の音声を取得中...')
         data = ask_page(vid) if ask_page and tools.site(vid) != 'yt' else None
@@ -129,7 +135,10 @@ class RefLoader:
         finally:
             os.remove(src)
         feats = extract(pcm, REF_SR)
-        np.save(npy, feats)
+        tmp = npy + '.part'          # 書き込みの途中で終了しても、壊れたファイルを残さない
+        with open(tmp, 'wb') as f:
+            np.save(f, feats)
+        os.replace(tmp, npy)
         log(f'[ref] {vid} 準備完了 ({len(feats) / 100:.0f}s, {time.time() - t0:.1f}s)')
         prune_cache(keep=npy)
         return feats
@@ -305,7 +314,8 @@ class Bridge:
         self._last_err = 0.0
         self.audio = None
         self.matcher.on_event = lambda msg: log('[match] ' + msg)
-        self.conns, self.subs = set(), set()
+        self.conns = set()
+        self.subs = {}           # Sync ON のタブ (dict = ONにした順。末尾が最後)
         self.loop = None
         self.stop_event = None
         self.last_clock = None
@@ -418,7 +428,7 @@ class Bridge:
             self.map_off = None      # デッキが変わった = 別の曲
         self.prev_dj = (d.n, dj, now)
         # 音声でロックしている間は、DJ曲位置→MV位置 の対応を学習し続ける
-        if mstate == 'track' and mconf > 0.4 and now > self.jump_hold:
+        if mplay and d.playing and mconf > 0.4 and now > self.jump_hold:
             off = mpos - dj
             if self.map_off is None or abs(off - self.map_off) > 1.0:
                 self.map_off = off
@@ -453,7 +463,7 @@ class Bridge:
             if prefer in subs or not subs:
                 vid = tab_vid.get(prefer) if prefer is not None else None
             else:
-                vid = tab_vid.get(next(reversed(list(subs))))
+                vid = tab_vid.get(next(reversed(subs)))
             if vid is not None or prefer is not None:
                 self.set_video(vid)
 
@@ -491,11 +501,12 @@ class Bridge:
                             receiving = None
                     elif t == 'subscribe':
                         if m.get('value'):
-                            subs.discard(ws)
-                            subs.add(ws)            # 末尾 = 最後に Sync ON にしたタブ
+                            subs.pop(ws, None)
+                            subs[ws] = True         # 末尾 = 最後に Sync ON にしたタブ
                             pick_video(ws)
                         else:
-                            subs.discard(ws)
+                            subs.pop(ws, None)
+                            pick_video()            # まだ Sync ON のタブがあれば、その動画に戻る
                     elif t == 'source':
                         self.set_source(m.get('value'))
                     elif t == 'deck' and self.pl:
@@ -508,9 +519,10 @@ class Bridge:
                         self.map_off = None
             finally:
                 conns.discard(ws)
-                subs.discard(ws)
+                subs.pop(ws, None)
                 tab_vid.pop(ws, None)
                 push_tabs.discard(ws)
+                pick_video()
                 for job in list(self.page_audio.values()):
                     if job.ws is ws:
                         job.finish('接続が切れました')
@@ -532,7 +544,12 @@ class Bridge:
                         c = self.clock(time.perf_counter())
                         c['type'] = 'clock'
                         self.last_clock = c
-                        broadcast(subs, json.dumps(c, default=_jsonable))
+                        # 照合している動画と違う動画のタブには「触らない」(hold) を送る
+                        mine = [w for w in subs if tab_vid.get(w) == self.vid]
+                        broadcast(mine, json.dumps(c, default=_jsonable))
+                        if len(mine) < len(subs):
+                            broadcast([w for w in subs if tab_vid.get(w) != self.vid],
+                                      json.dumps({**c, 'hold': True}, default=_jsonable))
                     except Exception as e:  # noqa: BLE001  1回の失敗でブリッジ全体を止めない
                         now = time.time()
                         if now - self._last_err > 5:
